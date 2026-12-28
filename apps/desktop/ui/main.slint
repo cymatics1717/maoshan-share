@@ -72,21 +72,21 @@ component BottomTab inherits Rectangle {
     in property <bool> active;
     in property <bool> dark;
     callback clicked();
-    VerticalLayout {
+    HorizontalLayout {
         alignment: center;
-        spacing: 2px;
+        spacing: 6px;
         Text {
             text: root.icon;
             font-size: 17px;
             color: root.active ? #0071e3 : (root.dark ? #a1a1a6 : #717171);
-            horizontal-alignment: center;
+            vertical-alignment: center;
         }
         Text {
             text: root.text;
-            font-size: 10px;
+            font-size: 12px;
             font-weight: root.active ? 600 : 400;
             color: root.active ? #0071e3 : (root.dark ? #a1a1a6 : #717171);
-            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
     TouchArea {
@@ -96,13 +96,14 @@ component BottomTab inherits Rectangle {
 }
 
 component Card inherits Rectangle {
+    in property <bool> flat: false;
     border-radius: 10px;
     background: (Palette.color-scheme == ColorScheme.dark) ? #2c2c2e : #ffffff;
-    border-width: 1px;
+    border-width: root.flat ? 0px : 1px;
     border-color: (Palette.color-scheme == ColorScheme.dark) ? #ffffff14 : #0000001f;
-    drop-shadow-blur: 6px;
+    drop-shadow-blur: root.flat ? 0px : 6px;
     drop-shadow-color: (Palette.color-scheme == ColorScheme.dark) ? #00000040 : #00000008;
-    drop-shadow-offset-y: 1px;
+    drop-shadow-offset-y: root.flat ? 0px : 1px;
 }
 
 // Static text that can be mouse-selected and copied (Ctrl+C):
@@ -118,17 +119,49 @@ export global AutoCopy {
     callback selection-changed(text: string, anchor: int, cursor: int);
 }
 
-component SelectableText inherits TextInput {
-    in property <TextOverflow> overflow;
-    read-only: true;
-    single-line: root.overflow == TextOverflow.elide;
-    // Slint's selection clipboard is a no-op on Windows/macOS (only
-    // Linux has a primary selection), so copy-on-select is done here:
-    // report selection changes and let Rust write the clipboard.
-    changed cursor-position-byte-offset => {
-        if (root.has-selection) {
-            AutoCopy.selection-changed(root.text, root.anchor-position-byte-offset, root.cursor-position-byte-offset);
-        }
+// Plain (non-selectable) text for card contents and labels. These used
+// to be read-only TextInputs with copy-on-select, but touch selection
+// has no working copy path on Android, so cards show plain text and
+// offer an explicit copy icon instead (see CopyIcon below). The name
+// is kept so existing usages need no changes; `overflow: elide` now
+// binds to the native Text property.
+component SelectableText inherits Text {
+}
+
+// Copy icon drawn from two overlapping squares (no font glyph needed,
+// so it renders identically on every platform). The front square's
+// fill (`surface`) masks the back square's border behind it; pass the
+// card/window background color. Emits activate(payload) on tap; the
+// caller wires it to a copy callback.
+component CopyIcon inherits Rectangle {
+    in property <string> payload: "";
+    in property <color> surface: transparent;
+    callback activate(string);
+    width: 24px;
+    height: 24px;
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: 13px;
+        height: 13px;
+        border-radius: 3px;
+        border-width: 1.5px;
+        border-color: #0071e3;
+        background: root.surface;
+    }
+    Rectangle {
+        x: 8px;
+        y: 8px;
+        width: 13px;
+        height: 13px;
+        border-radius: 3px;
+        border-width: 1.5px;
+        border-color: #0071e3;
+        background: root.surface;
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activate(root.payload); }
     }
 }
 
@@ -138,8 +171,10 @@ component MacButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: false;
     in property <bool> enabled: true;
+    in property <length> btn-height: 30px;
+    in property <length> label-size: 13px;
     callback clicked();
-    height: 30px;
+    height: root.btn-height;
     border-radius: 7px;
     border-width: primary ? 0px : 1px;
     border-color: (Palette.color-scheme == ColorScheme.dark) ? #ffffff1f : #0000001f;
@@ -155,7 +190,7 @@ component MacButton inherits Rectangle {
         width: parent.width;
         height: parent.height;
         text: root.text;
-        font-size: 13px;
+        font-size: root.label-size;
         font-weight: root.primary ? 500 : 400;
         color: root.primary ? #ffffff : ((Palette.color-scheme == ColorScheme.dark) ? #f5f5f7 : #111111);
         horizontal-alignment: center;
@@ -174,8 +209,21 @@ component MacButton inherits Rectangle {
 component HistoryTable inherits Rectangle {
     in property <[HistoryItem]> items;
     in-out property <bool> expanded;
+    callback copy-history();
     in property <bool> dark;
     in property <length> viewport-width;
+    // Cap for overlay placement: the panel anchors to the page bottom
+    // and grows upward over the content beneath it.
+    in property <length> panel-max-height: 100000px;
+    // Solid card background in both states: even collapsed, the strip
+    // is a floating bar that obscures whatever scrolls beneath it.
+    background: root.dark ? #2c2c2e : #ffffff;
+    border-radius: 0px;
+    clip: false;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: #00000030;
+    drop-shadow-offset-y: root.expanded ? -2px : 0px;
+    height: vlayout.height;
     property <color> c-label: root.dark ? #f5f5f7 : #1d1d1f;
     property <color> c-label2: root.dark ? #d1d1d6 : #3a3a3c;
     property <color> c-secondary: root.dark ? #a1a1a6 : #6e6e73;
@@ -183,8 +231,8 @@ component HistoryTable inherits Rectangle {
     property <color> c-separator: root.dark ? #ffffff14 : #00000014;
     property <float> ratio: root.expanded ? 1.0 : 0.0;
     animate ratio { duration: 300ms; easing: ease-in-out; }
-            VerticalLayout {
-                height: 38px + root.ratio * ((root.items.length == 0 ? 76px : 79px + root.items.length * 35px) - 38px);
+            vlayout := VerticalLayout {
+                height: min(38px + root.ratio * ((root.items.length == 0 ? 76px : 79px + root.items.length * 35px) - 38px), root.panel-max-height);
                 spacing: 8px;
                 Rectangle {
                     height: 1px;
@@ -198,6 +246,18 @@ component HistoryTable inherits Rectangle {
                     padding-left: 4px;
                     padding-right: 6px;
                     spacing: 8px;
+                    Text {
+                        width: 24px;
+                        // ⊕ / ⊖: circled plus/minus, matching the expand
+                        // icons on settings cards.
+                        text: root.expanded ? "⊖" : "⊕";
+                        font-size: 20px;
+                        font-weight: 600;
+                        color: #0071e3;
+                        horizontal-alignment: center;
+                        horizontal-stretch: 0;
+                        vertical-alignment: center;
+                    }
                     SelectableText {
                         text: "传输记录";
                         font-size: 13px;
@@ -214,18 +274,20 @@ component HistoryTable inherits Rectangle {
                         vertical-alignment: center;
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    Text {
-                        // ∨ / › instead of ▾ / ▸ (missing in Microsoft YaHei).
-                        text: root.expanded ? "∨" : "›";
-                        font-size: 12px;
-                        color: root.c-secondary;
-                        horizontal-stretch: 0;
-                        vertical-alignment: center;
-                    }
                 }
                 hdr-ta := TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
                     mouse-cursor: pointer;
                     clicked => { root.expanded = !root.expanded; }
+                }
+                CopyIcon {
+                    x: parent.width - 38px;
+                    y: 3px;
+                    surface: root.dark ? #2c2c2e : #ffffff;
+                    activate(s) => { root.copy-history(); }
                 }
             }
             if root.ratio > 0.05 && root.items.length == 0: SelectableText {
@@ -250,7 +312,10 @@ component HistoryTable inherits Rectangle {
                         SelectableText { text: "大小 · 时间"; width: min(150px, root.viewport-width * 0.30); font-size: 11px; font-weight: 600; color: root.c-tertiary; horizontal-stretch: 0; }
                     }
                     Rectangle { height: 1px; background: root.c-separator; }
-                    VerticalLayout {
+                    Flickable {
+                        vertical-stretch: 1;
+                        mouse-drag-pan-enabled: true;
+                        VerticalLayout {
                         spacing: 0px;
                         for h[idx] in root.items: VerticalLayout {
                                     spacing: 0px;
@@ -303,6 +368,7 @@ component HistoryTable inherits Rectangle {
                                     }
                                 }
                             }
+                        }
                 }
             }
             }
@@ -310,14 +376,22 @@ component HistoryTable inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "茅山分享 · Maoshan Share";
-    width: 980px;
-    height: 640px;
+    // Android: the backend does not resize the window item to the
+    // screen, so the desktop 980x640 would overflow a phone's
+    // ~360dp-wide logical screen (sidebar layout clipped). Start at
+    // a phone size instead, which also selects the <600px bottom-tab
+    // layout below.
+    width: Platform.os == OperatingSystemType.android ? 360px : 980px;
+    height: Platform.os == OperatingSystemType.android ? 780px : 640px;
     background: c-window;
     // Windows: default to Microsoft YaHei. OS script fallback alone
     // (DirectWrite picks one font for the whole Han script sample)
-    // leaves many common simplified glyphs as boxes there. Other
-    // platforms keep the system default (empty = platform default).
-    default-font-family: Platform.os == OperatingSystemType.windows ? "Microsoft YaHei" : "";
+    // leaves many common simplified glyphs as boxes there. Android:
+    // name the system CJK family explicitly — the platform default
+    // (Roboto) has no CJK and Slint's fallback there leaves many
+    // common Han glyphs as boxes. Other platforms keep the system
+    // default (empty = platform default).
+    default-font-family: Platform.os == OperatingSystemType.windows ? "Microsoft YaHei" : Platform.os == OperatingSystemType.android ? "Noto Sans CJK SC" : "";
 
     // System light/dark palette (follows macOS appearance).
     property <bool> dark: (Palette.color-scheme == ColorScheme.dark);
@@ -351,6 +425,9 @@ export component MainWindow inherits Window {
     in-out property <bool> set-basic-open: true;
     in-out property <bool> set-routing-open: true;
     in-out property <bool> set-device-open: false;
+    in-out property <bool> set-about-open: true;
+    in property <string> app-version: "0.1.0";
+    in property <string> app-desc: "简单快速的跨平台文件分享：与局域网（或同一虚拟网络）里的另一台设备点对点加密传输文件、文件夹与文字，无需账号、无需云端。";
     in-out property <string> text-input;
     in-out property <bool> show-text-input: false;
     in-out property <bool> show-incoming: false;
@@ -374,6 +451,7 @@ export component MainWindow inherits Window {
     callback pick-files();
     callback pick-folder();
     callback pick-clipboard();
+    callback screenshot();
     callback add-text();
     callback remove-item(int);
     callback send-to(string);
@@ -386,6 +464,10 @@ export component MainWindow inherits Window {
     callback open-qr();
     callback close-qr();
     callback copy-invite();
+    callback copy-text(string);
+    callback copy-local-info();
+    callback copy-peer(string);
+    callback copy-history();
     callback pick-download-dir();
     callback save-settings();
 
@@ -571,6 +653,18 @@ export component MainWindow inherits Window {
                     vertical-alignment: center;
                     wrap: word-wrap;
                 }
+                Text {
+                    x: 6px;
+                    y: 5px;
+                    width: 24px;
+                    height: 24px;
+                    text: root.network-expanded ? "⊖" : "⊕";
+                    font-size: 20px;
+                    font-weight: 600;
+                    color: #0071e3;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
                 TouchArea {
                     x: 0px;
                     y: 0px;
@@ -578,6 +672,12 @@ export component MainWindow inherits Window {
                     height: parent.height;
                     mouse-cursor: pointer;
                     clicked => { root.network-expanded = !root.network-expanded; }
+                }
+                CopyIcon {
+                    x: parent.width - 28px;
+                    y: 5px;
+                    surface: root.c-window;
+                    activate(s) => { root.copy-local-info(); }
                 }
             }
             Rectangle {
@@ -603,21 +703,36 @@ export component MainWindow inherits Window {
                     clicked => { root.network-expanded = !root.network-expanded; }
                 }
             }
-            SelectableText {
-                text: "设备指纹 SHA-256  " + root.fingerprint;
-                font-size: 11px;
-                color: root.c-tertiary;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-            if root.network-expanded: VerticalLayout {
-                spacing: 3px;
-                for line in root.network-info-lines: SelectableText {
-                    text: line;
-                    font-size: 12px;
-                    color: root.c-secondary;
+            // Fixed-width box so the long fingerprint wraps instead of
+            // widening the page (plain Text preferred width is unwrapped).
+            Rectangle {
+                height: 48px;
+                SelectableText {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text: "设备指纹 SHA-256  " + root.fingerprint;
+                    font-size: 11px;
+                    color: root.c-tertiary;
                     horizontal-alignment: center;
+                    vertical-alignment: center;
                     wrap: word-wrap;
+                }
+            }
+            if root.network-expanded: Rectangle {
+                VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    spacing: 3px;
+                    for line in root.network-info-lines: SelectableText {
+                        text: line;
+                        font-size: 12px;
+                        color: root.c-secondary;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
                 }
             }
             if root.transfer-active: HorizontalLayout {
@@ -640,12 +755,6 @@ export component MainWindow inherits Window {
                 }
             }
             Rectangle { vertical-stretch: 1; }
-            HistoryTable {
-                items: root.history;
-                expanded <=> root.history-expanded;
-                dark: root.dark;
-                viewport-width: root.width;
-            }
             }
             }
             Rectangle {
@@ -687,12 +796,32 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                Rectangle { vertical-stretch: 1; }
+                HistoryTable {
+                    panel-max-height: parent.height - 56px;
+                    items: root.history;
+                    expanded <=> root.history-expanded;
+                    dark: root.dark;
+                    viewport-width: root.width;
+                    copy-history => { root.copy-history(); }
+                }
+                Rectangle { height: 0px; }
+            }
         }
 
         // ---------- send page ----------
-        if root.tab == 1: VerticalLayout {
-            vertical-stretch: 1;
-            padding-top: 20px;
+        if root.tab == 1: Rectangle {
+            VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            // Phones draw full-screen under the status bar: 20px leaves
+            // the source buttons tucked against it, so give them more air.
+            padding-top: root.width < 600px ? 56px : 20px;
             HorizontalLayout {
             alignment: center;
             VerticalLayout {
@@ -704,17 +833,23 @@ export component MainWindow inherits Window {
                     spacing: 10px;
                     HorizontalLayout {
                         spacing: 10px;
-                        MacButton { text: "选择文件"; primary: true; horizontal-stretch: 1; clicked => { root.pick-files(); } }
-                        MacButton { text: "选择文件夹"; horizontal-stretch: 1; clicked => { root.pick-folder(); } }
+                        MacButton { text: "选择文件"; primary: true; horizontal-stretch: 1; btn-height: root.width < 600px ? 40px : 30px; label-size: root.width < 600px ? 15px : 13px; clicked => { root.pick-files(); } }
+                        MacButton { text: "选择文件夹"; horizontal-stretch: 1; btn-height: root.width < 600px ? 40px : 30px; label-size: root.width < 600px ? 15px : 13px; clicked => { root.pick-folder(); } }
                     }
                     HorizontalLayout {
                         spacing: 10px;
                         MacButton {
                             text: "添加文本";
+                            btn-height: root.width < 600px ? 40px : 30px;
+                            label-size: root.width < 600px ? 15px : 13px;
                             horizontal-stretch: 1;
                             clicked => { root.show-text-input = !root.show-text-input; }
                         }
-                        MacButton { text: "剪贴板内容"; horizontal-stretch: 1; clicked => { root.pick-clipboard(); } }
+                        MacButton { text: "剪贴板内容"; horizontal-stretch: 1; btn-height: root.width < 600px ? 40px : 30px; label-size: root.width < 600px ? 15px : 13px; clicked => { root.pick-clipboard(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        MacButton { text: "截屏"; horizontal-stretch: 1; btn-height: root.width < 600px ? 40px : 30px; label-size: root.width < 600px ? 15px : 13px; clicked => { root.screenshot(); } }
                     }
                     if root.show-text-input: HorizontalLayout {
                         spacing: 10px;
@@ -726,6 +861,8 @@ export component MainWindow inherits Window {
                         MacButton {
                             text: "加入待发送";
                             primary: true;
+                            btn-height: root.width < 600px ? 40px : 30px;
+                            label-size: root.width < 600px ? 15px : 13px;
                             clicked => {
                                 root.add-text();
                                 root.show-text-input = false;
@@ -751,7 +888,7 @@ export component MainWindow inherits Window {
                             padding-left: 12px;
                             padding-right: 8px;
                             spacing: 8px;
-                            SelectableText { text: item.label; font-size: 13px; color: root.c-label; horizontal-stretch: 0; vertical-alignment: center; }
+                            SelectableText { text: item.label; font-size: 13px; color: root.c-label; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
                             SelectableText { text: item.size; font-size: 12px; color: root.c-tertiary; horizontal-stretch: 0; vertical-alignment: center; }
                             Rectangle { horizontal-stretch: 1; }
                             MacButton { text: "移除"; height: 28px; horizontal-stretch: 0; clicked => { root.remove-item(idx); } }
@@ -784,6 +921,7 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
                 VerticalLayout {
                     padding-right: 10px;
+                    padding-bottom: 46px;
                     spacing: 8px;
                     for d in root.devices: Card {
                         vertical-stretch: 0;
@@ -793,31 +931,31 @@ export component MainWindow inherits Window {
                         // overflowed the card border). Compute from line
                         // counts: 66 header + separator/labels + rows.
                         height: root.expanded-device-id == d.id ? 190px + (d.reachable-ips.length + d.endpoints.length) * 18px : 66px;
-                        TouchArea {
-                            x: 0px;
-                            y: 0px;
-                            width: parent.width;
-                            height: parent.height;
-                            mouse-cursor: pointer;
-                            clicked => {
-                                if root.selected.length > 0 {
-                                    root.send-to(d.id);
-                                }
-                            }
-                        }
                         card-layout := VerticalLayout {
                             padding: 12px;
+                            padding-left: root.width < 600px ? 10px : 12px;
+                            padding-right: root.width < 600px ? 10px : 12px;
                             spacing: 10px;
                             Rectangle {
                                 HorizontalLayout {
-                                    spacing: 12px;
+                                    spacing: root.width < 600px ? 8px : 12px;
+                            Text {
+                                width: 24px;
+                                text: root.expanded-device-id == d.id ? "⊖" : "⊕";
+                                font-size: 20px;
+                                font-weight: 600;
+                                color: #0071e3;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                horizontal-stretch: 0;
+                            }
                             VerticalLayout {
                                 horizontal-stretch: 0;
                                 alignment: center;
                                 Rectangle {
-                                    width: 42px;
-                                    height: 42px;
-                                    border-radius: 21px;
+                                    width: root.width < 600px ? 36px : 42px;
+                                    height: root.width < 600px ? 36px : 42px;
+                                    border-radius: root.width < 600px ? 18px : 21px;
                                     background: root.dark ? #1c3455 : #e3eefc;
                                     Text {
                                         x: 0px;
@@ -835,7 +973,10 @@ export component MainWindow inherits Window {
                             }
                             VerticalLayout {
                                 horizontal-stretch: 0;
-                                width: min(290px, root.width * 0.42);
+                                // Narrower share on phones: avatar + text +
+                                // copy + expand + send button are fixed-width,
+                                // so at 360px the 0.42 share overflowed the card.
+                                width: min(290px, root.width * (root.width < 600px ? 0.30 : 0.42));
                                 spacing: 3px;
                                 alignment: center;
                                 HorizontalLayout {
@@ -877,79 +1018,71 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Rectangle { horizontal-stretch: 1; }
-                            VerticalLayout {
-                                horizontal-stretch: 0;
-                                alignment: center;
-                                Rectangle {
-                                    width: 28px;
-                                    height: 28px;
-                                    Text {
-                                        x: 0px;
-                                        y: 0px;
-                                        width: parent.width;
-                                        height: parent.height;
-                                        text: root.expanded-device-id == d.id ? "−" : "+";
-                                        color: #0071e3;
-                                        font-size: 16px;
-                                        font-weight: 600;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                    TouchArea {
-                                        x: 0px;
-                                        y: 0px;
-                                        width: parent.width;
-                                        height: parent.height;
-                                        mouse-cursor: pointer;
-                                        clicked => {
-                                            root.expanded-device-id = root.expanded-device-id == d.id ? "" : d.id;
-                                        }
-                                    }
-                                }
+                        }
+                        // Whole header row toggles expansion; copy/send
+                        // buttons overlay its right edge above the toggle.
+                        TouchArea {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.expanded-device-id = root.expanded-device-id == d.id ? "" : d.id;
                             }
-                            VerticalLayout {
-                                horizontal-stretch: 0;
-                                alignment: center;
-                                MacButton {
-                                    text: "发送";
-                                    primary: true;
-                                    width: 72px;
-                                    height: 36px;
-                                    enabled: root.selected.length > 0;
-                                    clicked => { root.send-to(d.id); }
-                                }
-                            }
+                        }
+                        CopyIcon {
+                            x: parent.width - 12px - (root.width < 600px ? 60px : 72px) - 8px - 24px;
+                            y: (parent.height - 24px) / 2;
+                            payload: d.id;
+                            surface: root.c-card;
+                            activate(s) => { root.copy-peer(s); }
+                        }
+                        MacButton {
+                            x: parent.width - 12px - (root.width < 600px ? 60px : 72px);
+                            y: (parent.height - 36px) / 2;
+                            text: "发送";
+                            primary: true;
+                            width: root.width < 600px ? 60px : 72px;
+                            height: 36px;
+                            enabled: root.selected.length > 0;
+                            clicked => { root.send-to(d.id); }
                         }
                         }
                         if root.expanded-device-id == d.id: Rectangle { height: 1px; background: root.c-separator; }
-                        if root.expanded-device-id == d.id: VerticalLayout {
-                            spacing: 8px;
-                            SelectableText { text: "可达地址"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                        if root.expanded-device-id == d.id: Rectangle {
                             VerticalLayout {
-                                spacing: 3px;
-                                for line in d.reachable-ips: SelectableText {
-                                    text: line;
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                spacing: 8px;
+                                SelectableText { text: "可达地址"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    for line in d.reachable-ips: SelectableText {
+                                        text: line;
+                                        font-size: 12px;
+                                        color: root.c-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                SelectableText { text: "全部端点"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                                VerticalLayout {
+                                    spacing: 3px;
+                                    for line in d.endpoints: SelectableText {
+                                        text: line;
+                                        font-size: 12px;
+                                        color: root.c-secondary;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                SelectableText { text: "设备指纹（SHA-256，首次配对后固定）"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                                SelectableText {
+                                    text: d.fingerprint;
                                     font-size: 12px;
                                     color: root.c-secondary;
                                     wrap: word-wrap;
                                 }
-                            }
-                            SelectableText { text: "全部端点"; font-size: 13px; font-weight: 700; color: root.c-label2; }
-                            VerticalLayout {
-                                spacing: 3px;
-                                for line in d.endpoints: SelectableText {
-                                    text: line;
-                                    font-size: 12px;
-                                    color: root.c-secondary;
-                                    wrap: word-wrap;
-                                }
-                            }
-                            SelectableText { text: "设备指纹（SHA-256，首次配对后固定）"; font-size: 13px; font-weight: 700; color: root.c-label2; }
-                            SelectableText {
-                                text: d.fingerprint;
-                                font-size: 12px;
-                                color: root.c-secondary;
-                                wrap: word-wrap;
                             }
                         }
                         }
@@ -980,29 +1113,47 @@ export component MainWindow inherits Window {
             }
             }
             }
+            }
             VerticalLayout {
-                padding-left: 20px;
-                padding-right: 20px;
-                spacing: 8px;
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                Rectangle { vertical-stretch: 1; }
                 HistoryTable {
+                    panel-max-height: parent.height - 56px;
                     items: root.history;
                     expanded <=> root.history-expanded;
                     dark: root.dark;
                     viewport-width: root.width;
+                    copy-history => { root.copy-history(); }
                 }
+                Rectangle { height: 0px; }
             }
         }
 
         // ---------- settings page ----------
-        if root.tab == 2: ScrollView {
+        // Grouped-list look (like a profile/settings page): gray page
+        // background, flat white cards separated by gray bands.
+        if root.tab == 2: Rectangle {
+            background: root.dark ? #171719 : #ededed;
+            ScrollView {
+            width: parent.width;
+            height: parent.height;
             HorizontalLayout {
                 alignment: center;
-                padding: 22px;
+                padding-left: root.width < 600px ? 16px : 22px;
+                padding-right: root.width < 600px ? 16px : 22px;
+                padding-bottom: 22px;
+                // Phones draw full-screen under the status bar (like
+                // the send page): keep the "设置" title clear of it.
+                padding-top: root.width < 600px ? 44px : 22px;
                 VerticalLayout {
-                width: min(720px, root.width - 40px);
+                width: root.width < 600px ? root.width - 32px : min(720px, root.width - 40px);
                 spacing: 12px;
                 SelectableText { text: "设置"; font-size: 20px; font-weight: 700; color: root.c-label; }
                 Card {
+                    flat: true;
                     vertical-stretch: 0;
                     VerticalLayout {
                         padding: 12px;
@@ -1011,13 +1162,23 @@ export component MainWindow inherits Window {
                             height: 24px;
                             HorizontalLayout {
                                 spacing: 8px;
+                                Text { width: 24px; text: root.set-basic-open ? "⊖" : "⊕"; font-size: 20px; font-weight: 600; color: #0071e3; horizontal-alignment: center; horizontal-stretch: 0; vertical-alignment: center; }
                                 SelectableText { text: "基本信息"; font-size: 13px; font-weight: 600; color: root.c-label; horizontal-stretch: 0; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
-                                Text { text: root.set-basic-open ? "−" : "+"; font-size: 16px; font-weight: 600; color: #0071e3; horizontal-stretch: 0; vertical-alignment: center; }
                             }
-                            TouchArea { mouse-cursor: pointer; clicked => { root.set-basic-open = !root.set-basic-open; } }
+                            TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; mouse-cursor: pointer; clicked => { root.set-basic-open = !root.set-basic-open; } }
+                            CopyIcon {
+                                x: parent.width - 24px;
+                                y: 0px;
+                                payload: root.device-name + "\n下载目录：" + root.download-dir;
+                                surface: root.c-card;
+                                activate(s) => { root.copy-text(s); }
+                            }
                         }
-                        if root.set-basic-open: Rectangle { height: 1px; background: root.c-separator; }
+                        if root.set-basic-open: HorizontalLayout {
+                            Rectangle { width: 32px; }
+                            Rectangle { height: 1px; background: root.c-separator; horizontal-stretch: 1; }
+                        }
                         if root.set-basic-open: VerticalLayout {
                             spacing: 8px;
                             SelectableText { text: "设备名称"; font-size: 13px; font-weight: 700; color: root.c-label2; }
@@ -1032,6 +1193,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 Card {
+                    flat: true;
                     vertical-stretch: 0;
                     VerticalLayout {
                         padding: 12px;
@@ -1040,13 +1202,23 @@ export component MainWindow inherits Window {
                             height: 24px;
                             HorizontalLayout {
                                 spacing: 8px;
+                                Text { width: 24px; text: root.set-routing-open ? "⊖" : "⊕"; font-size: 20px; font-weight: 600; color: #0071e3; horizontal-alignment: center; horizontal-stretch: 0; vertical-alignment: center; }
                                 SelectableText { text: "网络与路由"; font-size: 13px; font-weight: 600; color: root.c-label; horizontal-stretch: 0; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
-                                Text { text: root.set-routing-open ? "−" : "+"; font-size: 16px; font-weight: 600; color: #0071e3; horizontal-stretch: 0; vertical-alignment: center; }
                             }
-                            TouchArea { mouse-cursor: pointer; clicked => { root.set-routing-open = !root.set-routing-open; } }
+                            TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; mouse-cursor: pointer; clicked => { root.set-routing-open = !root.set-routing-open; } }
+                            CopyIcon {
+                                x: parent.width - 24px;
+                                y: 0px;
+                                payload: root.router-endpoint != "" ? root.router-endpoint : root.invite-text;
+                                surface: root.c-card;
+                                activate(s) => { root.copy-text(s); }
+                            }
                         }
-                        if root.set-routing-open: Rectangle { height: 1px; background: root.c-separator; }
+                        if root.set-routing-open: HorizontalLayout {
+                            Rectangle { width: 32px; }
+                            Rectangle { height: 1px; background: root.c-separator; horizontal-stretch: 1; }
+                        }
                         if root.set-routing-open: VerticalLayout {
                             spacing: 8px;
                             SelectableText { text: "zenohd 路由端点（可选）"; font-size: 13px; font-weight: 700; color: root.c-label2; }
@@ -1069,6 +1241,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 Card {
+                    flat: true;
                     vertical-stretch: 0;
                     VerticalLayout {
                         padding: 12px;
@@ -1077,13 +1250,22 @@ export component MainWindow inherits Window {
                             height: 24px;
                             HorizontalLayout {
                                 spacing: 8px;
+                                Text { width: 24px; text: root.set-device-open ? "⊖" : "⊕"; font-size: 20px; font-weight: 600; color: #0071e3; horizontal-alignment: center; horizontal-stretch: 0; vertical-alignment: center; }
                                 SelectableText { text: "设备信息"; font-size: 13px; font-weight: 600; color: root.c-label; horizontal-stretch: 0; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
-                                Text { text: root.set-device-open ? "−" : "+"; font-size: 16px; font-weight: 600; color: #0071e3; horizontal-stretch: 0; vertical-alignment: center; }
                             }
-                            TouchArea { mouse-cursor: pointer; clicked => { root.set-device-open = !root.set-device-open; } }
+                            TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; mouse-cursor: pointer; clicked => { root.set-device-open = !root.set-device-open; } }
+                            CopyIcon {
+                                x: parent.width - 24px;
+                                y: 0px;
+                                surface: root.c-card;
+                                activate(s) => { root.copy-local-info(); }
+                            }
                         }
-                        if root.set-device-open: Rectangle { height: 1px; background: root.c-separator; }
+                        if root.set-device-open: HorizontalLayout {
+                            Rectangle { width: 32px; }
+                            Rectangle { height: 1px; background: root.c-separator; horizontal-stretch: 1; }
+                        }
                         if root.set-device-open: VerticalLayout {
                             spacing: 8px;
                             SelectableText { text: "本机监听端点（全部网卡）"; font-size: 13px; font-weight: 700; color: root.c-label2; }
@@ -1107,6 +1289,46 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                Card {
+                    flat: true;
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        Rectangle {
+                            height: 24px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { width: 24px; text: root.set-about-open ? "⊖" : "⊕"; font-size: 20px; font-weight: 600; color: #0071e3; horizontal-alignment: center; horizontal-stretch: 0; vertical-alignment: center; }
+                                SelectableText { text: "关于"; font-size: 13px; font-weight: 600; color: root.c-label; horizontal-stretch: 0; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            TouchArea { x: 0px; y: 0px; width: parent.width; height: parent.height; mouse-cursor: pointer; clicked => { root.set-about-open = !root.set-about-open; } }
+                            CopyIcon {
+                                x: parent.width - 24px;
+                                y: 0px;
+                                payload: "软件版本：v" + root.app-version + "\n功能介绍：" + root.app-desc + "\n项目地址：https://github.com/cymatics1717/maoshan-share\n作者：wayne wang";
+                                surface: root.c-card;
+                                activate(s) => { root.copy-text(s); }
+                            }
+                        }
+                        if root.set-about-open: HorizontalLayout {
+                            Rectangle { width: 32px; }
+                            Rectangle { height: 1px; background: root.c-separator; horizontal-stretch: 1; }
+                        }
+                        if root.set-about-open: VerticalLayout {
+                            spacing: 8px;
+                            SelectableText { text: "软件版本"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                            SelectableText { text: "v" + root.app-version; font-size: 12px; color: root.c-secondary; }
+                            SelectableText { text: "功能介绍"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                            SelectableText { text: root.app-desc; font-size: 12px; color: root.c-secondary; wrap: word-wrap; }
+                            SelectableText { text: "项目地址"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                            SelectableText { text: "https://github.com/cymatics1717/maoshan-share"; font-size: 12px; color: root.c-secondary; wrap: word-wrap; }
+                            SelectableText { text: "作者"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                            SelectableText { text: "wayne wang"; font-size: 12px; color: root.c-secondary; }
+                        }
+                    }
+                }
                 HorizontalLayout {
                     spacing: 10px;
                     MacButton { text: "通过二维码分享此设备"; clicked => { root.open-qr(); } }
@@ -1119,14 +1341,17 @@ export component MainWindow inherits Window {
                 Rectangle { height: 8px; }
                 }
             }
+            }
         }
 
         // ---------- status bar ----------
-        Rectangle {
+        // Bottom chrome: desktop keeps the status strip; on mobile it
+        // is hidden and transient outcomes surface as platform toasts
+        // (Android) instead. Transfer progress on mobile is the thin
+        // line above the tab bar below.
+        if root.width >= 600px: Rectangle {
             height: 34px;
             background: root.c-card;
-            border-width: 1px;
-            border-color: root.c-separator;
             HorizontalLayout {
                 padding-left: 14px;
                 padding-right: 14px;
@@ -1137,7 +1362,8 @@ export component MainWindow inherits Window {
                     font-size: 12px;
                     color: root.c-label2;
                     vertical-alignment: center;
-                    wrap: word-wrap;
+                    overflow: elide;
+                    horizontal-stretch: 1;
                 }
                 Rectangle { }
                 if root.transfer-active: HorizontalLayout {
@@ -1149,20 +1375,24 @@ export component MainWindow inherits Window {
         }
         }
         }
+        if root.width < 600px && root.transfer-active: Rectangle {
+            height: 3px;
+            background: root.c-separator;
+            Rectangle {
+                width: parent.width * root.progress;
+                height: parent.height;
+                background: #0071e3;
+            }
+        }
         if root.width < 600px: Rectangle {
             height: 58px;
             background: root.c-card;
-            Rectangle {
-                height: 1px;
-                width: parent.width;
-                background: root.c-separator;
-            }
             HorizontalLayout {
                 padding-top: 4px;
                 padding-bottom: 4px;
                 BottomTab { icon: "↓"; text: "接收"; active: root.tab == 0; dark: root.dark; horizontal-stretch: 1; clicked => { root.tab = 0; root.tab-changed(0); } }
                 BottomTab { icon: "↑"; text: "发送"; active: root.tab == 1; dark: root.dark; horizontal-stretch: 1; clicked => { root.tab = 1; root.tab-changed(1); } }
-                BottomTab { icon: "⚙"; text: "设置"; active: root.tab == 2; dark: root.dark; horizontal-stretch: 1; clicked => { root.tab = 2; root.tab-changed(2); } }
+                BottomTab { icon: "≡"; text: "设置"; active: root.tab == 2; dark: root.dark; horizontal-stretch: 1; clicked => { root.tab = 2; root.tab-changed(2); } }
             }
         }
     }

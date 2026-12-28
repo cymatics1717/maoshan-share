@@ -3410,6 +3410,7 @@ dependencies = [
  "cc",
  "chrono",
  "dirs",
+ "jni 0.22.5",
  "maoshan-core",
  "maoshan-net",
  "qrcode",

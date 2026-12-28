@@ -101,6 +101,262 @@ fn load_settings() -> Settings {
     s
 }
 
+/// Write text to the system clipboard via the Slint Android platform
+/// backend (JNI ClipboardManager); arboard has no Android backend.
+fn write_clipboard_text(text: &str) -> Result<(), String> {
+    use slint::platform::Platform as _;
+    let ctx = slint::private_unstable_api::ensure_context()
+        .map_err(|_| "platform unavailable".to_string())?;
+    ctx.platform()
+        .set_clipboard_text(text, slint::platform::Clipboard::DefaultClipboard);
+    Ok(())
+}
+
+/// Show a transient platform Toast (Android native popup) for key
+/// outcomes: send/copy success and failures. The status-bar text
+/// remains the persistent record; the toast is the glanceable one.
+fn show_toast(msg: &str) {
+    use jni::{
+        jni_sig, jni_str,
+        objects::{JObject, JValue},
+        refs::Global,
+        JavaVM,
+    };
+    let Some(app) = ANDROID_APP.get() else {
+        eprintln!("[maoshan-toast] no android app");
+        return;
+    };
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as *mut jni::sys::JavaVM) };
+    let msg = msg.to_string();
+    let r = vm.attach_current_thread::<_, _, jni::errors::Error>(|env| {
+        let raw = app.activity_as_ptr() as jni::sys::jobject;
+        let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw)? };
+        let loader = env
+            .call_method(
+                activity.as_ref(),
+                jni_str!("getClassLoader"),
+                jni_sig!("()Ljava/lang/ClassLoader;"),
+                &[],
+            )?
+            .l()?;
+        let class_name = env.new_string("org.maoshan.share.ToastHelper")?;
+        let cls_obj = env
+            .call_method(
+                &loader,
+                jni_str!("loadClass"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                &[JValue::Object(&class_name)],
+            )?
+            .l()?;
+        let cls = unsafe { jni::objects::JClass::from_raw(env, cls_obj.into_raw()) };
+        let text = env.new_string(&msg)?;
+        env.call_static_method(
+            &cls,
+            jni_str!("showText"),
+            jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
+            &[
+                JValue::Object(activity.as_ref()),
+                JValue::Object(&text),
+            ],
+        )?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        eprintln!("[maoshan-toast] failed for {msg:?}: {e}");
+    }
+}
+
+fn read_clipboard_text() -> Result<Option<String>, String> {
+    use slint::platform::Platform as _;
+    let ctx = slint::private_unstable_api::ensure_context()
+        .map_err(|_| "platform unavailable".to_string())?;
+    Ok(ctx
+        .platform()
+        .clipboard_text(slint::platform::Clipboard::DefaultClipboard))
+}
+
+/// Launch PickerActivity (SAF file/folder/dir picker or screenshot)
+/// via JNI on the NativeActivity instance. The activity copies picks
+/// into the cache dir and writes picked_result.json; start_picker
+/// polls for that file.
+fn launch_picker_jni(mode: &str) -> Result<(), String> {
+    use jni::{
+        objects::{JObject, JValue},
+        refs::Global,
+        JavaVM,
+    };
+    let app = ANDROID_APP
+        .get()
+        .ok_or_else(|| "app not ready".to_string())?;
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as *mut jni::sys::JavaVM) };
+    let mode = mode.to_string();
+    vm.attach_current_thread::<_, _, jni::errors::Error>(|env| {
+        let raw = app.activity_as_ptr() as jni::sys::jobject;
+        let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw)? };
+        let loader = env
+            .call_method(
+                activity.as_ref(),
+                jni::jni_str!("getClassLoader"),
+                jni::jni_sig!("()Ljava/lang/ClassLoader;"),
+                &[],
+            )?
+            .l()?;
+        let class_name = env.new_string("org.maoshan.share.PickerActivity")?;
+        let cls = env
+            .call_method(
+                &loader,
+                jni::jni_str!("loadClass"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                &[JValue::Object(&class_name)],
+            )?
+            .l()?;
+        let intent_class = env.find_class(jni::jni_str!("android/content/Intent"))?;
+        let intent = env.new_object(
+            &intent_class,
+            jni::jni_sig!("(Landroid/content/Context;Ljava/lang/Class;)V"),
+            &[JValue::Object(activity.as_ref()), JValue::Object(&cls)],
+        )?;
+        let key = env.new_string("mode")?;
+        let val = env.new_string(&mode)?;
+        env.call_method(
+            &intent,
+            jni::jni_str!("putExtra"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
+            &[JValue::Object(&key), JValue::Object(&val)],
+        )?;
+        env.call_method(
+            activity.as_ref(),
+            jni::jni_str!("startActivity"),
+            jni::jni_sig!("(Landroid/content/Intent;)V"),
+            &[JValue::Object(&intent)],
+        )?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn picker_result_path() -> PathBuf {
+    config_dir().join("picked_result.json")
+}
+
+fn handle_picker_result(ui: &MainWindow, selected: &Arc<Mutex<Vec<ShareItem>>>, raw: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        ui.set_status_text("选择结果解析失败".into());
+        show_toast("选择结果解析失败");
+        return;
+    };
+    let mode = v["mode"].as_str().unwrap_or("");
+    match mode {
+        "files" | "screenshot" => {
+            let mut items = selected.lock().unwrap();
+            let mut added = 0usize;
+            if let Some(arr) = v["items"].as_array() {
+                for it in arr {
+                    if let Some(p) = it["path"].as_str() {
+                        let pb = PathBuf::from(p);
+                        if pb.exists() {
+                            items.push(ShareItem::File(pb));
+                            added += 1;
+                        }
+                    }
+                }
+            }
+            refresh_selected_model(ui, &items);
+            let msg = if mode == "screenshot" {
+                "截屏已加入待发送".to_string()
+            } else {
+                format!("已添加 {added} 个文件到待发送")
+            };
+            ui.set_status_text(msg.clone().into());
+            show_toast(&msg);
+        }
+        "folder" => {
+            let mut items = selected.lock().unwrap();
+            let mut name = String::new();
+            if let Some(arr) = v["items"].as_array() {
+                if let Some(first) = arr.first() {
+                    if let Some(p) = first["path"].as_str() {
+                        let pb = PathBuf::from(p);
+                        if pb.exists() {
+                            name = first["name"].as_str().unwrap_or("文件夹").to_string();
+                            items.push(ShareItem::Folder(pb));
+                        }
+                    }
+                }
+            }
+            refresh_selected_model(ui, &items);
+            ui.set_status_text(format!("已添加文件夹「{name}」到待发送").into());
+            show_toast(&format!("已添加文件夹「{name}」到待发送"));
+        }
+        "dir" => {
+            if let Some(p) = v["path"].as_str() {
+                ui.set_download_dir(p.into());
+                ui.set_status_text("下载目录已选择，保存设置并重启后生效".into());
+                show_toast("下载目录已选择，保存设置并重启后生效");
+            }
+        }
+        "cancelled" => {
+            let msg = v["message"].as_str().unwrap_or("已取消选择").to_string();
+            ui.set_status_text(msg.clone().into());
+            show_toast(&msg);
+        }
+        "error" => {
+            let msg = format!("操作失败：{}", v["message"].as_str().unwrap_or("未知错误"));
+            ui.set_status_text(msg.clone().into());
+            show_toast(&msg);
+        }
+        _ => {
+            ui.set_status_text("选择结果解析失败".into());
+            show_toast("选择结果解析失败");
+        }
+    }
+}
+
+fn start_picker(
+    timer: &std::rc::Rc<slint::Timer>,
+    ui: &MainWindow,
+    selected: &Arc<Mutex<Vec<ShareItem>>>,
+    mode: &str,
+) {
+    let _ = std::fs::remove_file(picker_result_path());
+    match launch_picker_jni(mode) {
+        Ok(()) => {
+            ui.set_status_text(
+                match mode {
+                    "files" => "正在选择文件…",
+                    "folder" | "dir" => "正在选择文件夹…",
+                    "screenshot" => "正在截屏…",
+                    _ => "正在选择…",
+                }
+                .into(),
+            );
+            let weak = ui.as_weak();
+            let selected = selected.clone();
+            let timer_c = timer.clone();
+            timer.start(
+                slint::TimerMode::Repeated,
+                std::time::Duration::from_millis(300),
+                move || {
+                    let Some(ui_) = weak.upgrade() else {
+                        timer_c.stop();
+                        return;
+                    };
+                    let Ok(raw) = std::fs::read_to_string(picker_result_path()) else {
+                        return;
+                    };
+                    let _ = std::fs::remove_file(picker_result_path());
+                    timer_c.stop();
+                    handle_picker_result(&ui_, &selected, &raw);
+                },
+            );
+        }
+        Err(e) => {
+            ui.set_status_text(format!("无法打开选择器：{e}").into());
+            show_toast(&format!("无法打开选择器：{e}"));
+        }
+    }
+}
+
 /// Append a diagnostic line to `<config>/clipboard.log` (bounded size).
 /// Used to trace the clipboard send/receive path end to end.
 fn clip_log(msg: &str) {
@@ -338,8 +594,11 @@ fn qr_image_for(text: &str) -> Option<slint::Image> {
     Some(slint::Image::from_rgb8(buf))
 }
 
+static ANDROID_APP: std::sync::OnceLock<slint::android::AndroidApp> = std::sync::OnceLock::new();
+
 #[unsafe(no_mangle)]
 fn android_main(app: slint::android::AndroidApp) {
+    let _ = ANDROID_APP.set(app.clone());
     if let Some(p) = app.internal_data_path() {
         let _ = APP_CONFIG_DIR.set(p.join(APP_DIR));
     }
@@ -422,15 +681,50 @@ fn run_app() {
         });
     }
     ui.set_device_name(settings.device_name.clone().into());
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_router_endpoint(settings.router_endpoint.clone().into());
     ui.set_download_dir(settings.download_dir.clone().into());
 
     let selected: Arc<Mutex<Vec<ShareItem>>> = Arc::new(Mutex::new(Vec::new()));
+    let picker_timer = std::rc::Rc::new(slint::Timer::default());
+    // Safety net: if the NativeActivity is recreated mid-flow (e.g.
+    // MediaProjection), the in-flight poll timer dies with the old UI.
+    // Poll briefly at startup for an orphaned result file.
+    let startup_timer = std::rc::Rc::new(slint::Timer::default());
+    {
+        let weak = ui.as_weak();
+        let selected_start = selected.clone();
+        let timer_c = startup_timer.clone();
+        let ticks = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        startup_timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(300),
+            move || {
+                let n = ticks.get() + 1;
+                ticks.set(n);
+                if n > 400 {
+                    timer_c.stop();
+                    return;
+                }
+                let Some(ui_) = weak.upgrade() else {
+                    timer_c.stop();
+                    return;
+                };
+                let Ok(raw) = std::fs::read_to_string(picker_result_path()) else {
+                    return;
+                };
+                let _ = std::fs::remove_file(picker_result_path());
+                timer_c.stop();
+                handle_picker_result(&ui_, &selected_start, &raw);
+            },
+        );
+    }
     let pending_tid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let success_path: Arc<Mutex<PathBuf>> = Arc::new(Mutex::new(PathBuf::new()));
     let history_state: Arc<Mutex<Vec<HistoryEntry>>> = Arc::new(Mutex::new(load_history()));
     refresh_history_model(&ui, &history_state.lock().unwrap());
     let local_device: Arc<Mutex<Option<DeviceInfo>>> = Arc::new(Mutex::new(None));
+    let devices_state: Arc<Mutex<Vec<DeviceInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let invite_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let settings_state: Arc<Mutex<Settings>> = Arc::new(Mutex::new(settings.clone()));
     let local_seen = Arc::new(AtomicBool::new(false));
@@ -443,6 +737,7 @@ fn run_app() {
         let success_path_ev = success_path.clone();
         let history_ev = history_state.clone();
         let local_ev = local_device.clone();
+        let devices_ev = devices_state.clone();
         let invite_ev = invite_text.clone();
         let settings_ev = settings_state.clone();
         let seen_ev = local_seen.clone();
@@ -455,6 +750,7 @@ fn run_app() {
                 let success_path_ev = success_path_ev.clone();
                 let history_ev = history_ev.clone();
                 let local_ev = local_ev.clone();
+                let devices_ev = devices_ev.clone();
                 let invite_ev = invite_ev.clone();
                 let settings_ev = settings_ev.clone();
                 let seen_ev = seen_ev.clone();
@@ -527,6 +823,7 @@ fn run_app() {
                             *local_ev.lock().unwrap() = Some(d);
                         }
                         EngineEvent::Devices(list) => {
+                            *devices_ev.lock().unwrap() = list.clone();
                             // Show an IP this device can actually reach the
                             // peer on (same-subnet lane / router / global
                             // IPv6), not the first announced address, which
@@ -662,14 +959,13 @@ fn run_app() {
                                         .map_err(|e| e.to_string())
                                         .and_then(|bytes| {
                                             if display_name.to_lowercase().ends_with(".png") {
+                                                // Platform clipboard is text-only;
+                                                // the PNG stays in the download dir.
                                                 Ok(())
                                             } else {
-                                                match String::from_utf8(bytes) {
-                                                    Ok(_) => Err::<(), String>(
-                                                        "mobile clipboard unavailable".into(),
-                                                    ),
-                                                    Err(e2) => Err(e2.to_string()),
-                                                }
+                                                let text =
+                                                    String::from_utf8(bytes).map_err(|e| e.to_string())?;
+                                                write_clipboard_text(&text)
                                             }
                                         }) {
                                         Ok(()) => {
@@ -744,6 +1040,7 @@ fn run_app() {
                                 format!("已发送{}「{display_name}」给 {to_name}", kind.label())
                                     .into(),
                             );
+                            show_toast(&format!("已发送「{display_name}」"));
                             // Auto-expand the history table on completion.
                             ui.set_history_expanded(true);
                             push_history(
@@ -777,6 +1074,7 @@ fn run_app() {
                             ui.set_transfer_active(false);
                             ui.set_progress(0.0);
                             ui.set_status_text(format!("失败：{message}").into());
+                            show_toast(&format!("失败：{message}"));
                         }
                     }
                 });
@@ -798,29 +1096,28 @@ fn run_app() {
     {
         let weak = ui.as_weak();
         let selected = selected.clone();
+        let timer = picker_timer.clone();
         ui.on_pick_files(move || {
             let Some(ui_) = weak.upgrade() else { return };
-            // Android: system picker (SAF) not wired yet.
-            if let Some(paths) = None::<Vec<PathBuf>> {
-                let mut items = selected.lock().unwrap();
-                for p in paths {
-                    items.push(ShareItem::File(p));
-                }
-                refresh_selected_model(&ui_, &items);
-            }
+            start_picker(&timer, &ui_, &selected, "files");
         });
     }
     {
         let weak = ui.as_weak();
         let selected = selected.clone();
+        let timer = picker_timer.clone();
         ui.on_pick_folder(move || {
             let Some(ui_) = weak.upgrade() else { return };
-            // Android: system picker (SAF) not wired yet.
-            if let Some(p) = None::<PathBuf> {
-                let mut items = selected.lock().unwrap();
-                items.push(ShareItem::Folder(p));
-                refresh_selected_model(&ui_, &items);
-            }
+            start_picker(&timer, &ui_, &selected, "folder");
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let selected = selected.clone();
+        let timer = picker_timer.clone();
+        ui.on_screenshot(move || {
+            let Some(ui_) = weak.upgrade() else { return };
+            start_picker(&timer, &ui_, &selected, "screenshot");
         });
     }
     {
@@ -828,21 +1125,24 @@ fn run_app() {
         let selected = selected.clone();
         ui.on_pick_clipboard(move || {
             let Some(ui_) = weak.upgrade() else { return };
-            match Err::<String, String>("Android clipboard unavailable".into()) {
-                Ok(text) if !text.trim().is_empty() => {
+            match read_clipboard_text() {
+                Ok(Some(text)) if !text.trim().is_empty() => {
                     clip_log(&format!("pick_clipboard ok len={}", text.len()));
                     let mut items = selected.lock().unwrap();
                     items.push(ShareItem::Clipboard(text.clone()));
                     refresh_selected_model(&ui_, &items);
                     ui_.set_status_text(format!("已添加剪贴板内容（{} 字节）", text.len()).into());
+                    show_toast(&format!("已添加剪贴板内容（{} 字节）", text.len()));
                 }
                 Ok(_) => {
                     clip_log("pick_clipboard empty");
-                    ui_.set_status_text("剪贴板为空".into())
+                    ui_.set_status_text("剪贴板为空（图片剪贴板暂不支持）".into());
+                    show_toast("剪贴板为空（图片剪贴板暂不支持）")
                 }
                 Err(e) => {
                     clip_log(&format!("pick_clipboard err: {e}"));
-                    ui_.set_status_text(format!("读取剪贴板失败：{e}").into())
+                    ui_.set_status_text(format!("读取剪贴板失败：{e}").into());
+                    show_toast(&format!("读取剪贴板失败：{e}"))
                 }
             }
         });
@@ -999,20 +1299,113 @@ fn run_app() {
         ui.on_copy_invite(move || {
             let Some(ui_) = weak.upgrade() else { return };
             let text = invite.lock().unwrap().clone();
-            match Err::<(), String>("Android clipboard unavailable".into()) {
-                Ok(()) => ui_.set_status_text("邀请链接已复制".into()),
-                Err(e) => ui_.set_status_text(format!("复制失败：{e}").into()),
+            match write_clipboard_text(&text) {
+                Ok(()) => {
+                    ui_.set_status_text("邀请链接已复制".into());
+                    show_toast("邀请链接已复制");
+                }
+                Err(e) => { ui_.set_status_text(format!("复制失败：{e}").into()); show_toast(&format!("复制失败：{e}")); },
             }
         });
     }
     {
+        // Card copy icons: plain-text cards are not selectable, so each
+        // card with an expand affordance carries a copy icon that lands
+        // its key text on the system clipboard.
+        fn report(ui_: &MainWindow, text: &str) {
+            if text.trim().is_empty() {
+                ui_.set_status_text("暂无可复制的内容".into());
+                show_toast("暂无可复制的内容");
+            } else {
+                match write_clipboard_text(text) {
+                    Ok(()) => {
+                        ui_.set_status_text("已复制到剪贴板".into());
+                        show_toast("已复制到剪贴板");
+                    }
+                    Err(e) => { ui_.set_status_text(format!("复制失败：{e}").into()); show_toast(&format!("复制失败：{e}")); },
+                }
+            }
+        }
         let weak = ui.as_weak();
+        ui.on_copy_text(move |text| {
+            let Some(ui_) = weak.upgrade() else { return };
+            report(&ui_, &text.to_string());
+        });
+        let weak = ui.as_weak();
+        ui.on_copy_local_info(move || {
+            use slint::Model as _;
+            let Some(ui_) = weak.upgrade() else { return };
+            let mut parts: Vec<String> = Vec::new();
+            let name = ui_.get_device_name().to_string();
+            if !name.is_empty() {
+                parts.push(name);
+            }
+            let model = ui_.get_device_model().to_string();
+            if !model.is_empty() {
+                parts.push(model);
+            }
+            let lines = ui_.get_network_info_lines();
+            for i in 0..lines.row_count() {
+                if let Some(s) = lines.row_data(i) {
+                    parts.push(s.to_string());
+                }
+            }
+            let fp = ui_.get_fingerprint().to_string();
+            if !fp.is_empty() {
+                parts.push(format!("设备指纹（SHA-256）：{fp}"));
+            }
+            report(&ui_, &parts.join("\n"));
+        });
+        let weak = ui.as_weak();
+        let devices = devices_state.clone();
+        ui.on_copy_peer(move |id| {
+            let Some(ui_) = weak.upgrade() else { return };
+            let id = id.to_string();
+            let text = {
+                let list = devices.lock().unwrap();
+                match list.iter().find(|d| d.id == id) {
+                    Some(d) => {
+                        let mut p = vec![format!("{}\n{}", d.name, d.model)];
+                        if !d.ips.is_empty() {
+                            p.push(format!("IP地址：{}", d.ips.join(", ")));
+                        }
+                        if !d.endpoints.is_empty() {
+                            p.push(format!("端点：\n{}", d.endpoints.join("\n")));
+                        }
+                        p.push(format!("设备指纹（SHA-256）：{}", d.fingerprint));
+                        p.join("\n")
+                    }
+                    None => String::new(),
+                }
+            };
+            if text.is_empty() {
+                ui_.set_status_text("未找到该设备".into());
+                show_toast("未找到该设备");
+            } else {
+                report(&ui_, &text);
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_copy_history(move || {
+            use slint::Model as _;
+            let Some(ui_) = weak.upgrade() else { return };
+            let items = ui_.get_history();
+            let mut rows: Vec<String> = Vec::new();
+            for i in 0..items.row_count() {
+                if let Some(r) = items.row_data(i) {
+                    rows.push(format!("{} {} {} {}", r.direction, r.peer, r.detail, r.meta));
+                }
+            }
+            report(&ui_, &rows.join("\n"));
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let selected = selected.clone();
+        let timer = picker_timer.clone();
         ui.on_pick_download_dir(move || {
             let Some(ui_) = weak.upgrade() else { return };
-            // Android: system picker (SAF) not wired yet.
-            if let Some(p) = None::<PathBuf> {
-                ui_.set_download_dir(p.to_string_lossy().into_owned().into());
-            }
+            start_picker(&timer, &ui_, &selected, "dir");
         });
     }
     {
@@ -1048,6 +1441,7 @@ fn run_app() {
                 router_endpoint: router_field,
             });
             ui_.set_status_text("设置已保存并正在重连…（设备名/下载目录在重启应用后生效）".into());
+            show_toast("设置已保存并正在重连");
         });
     }
 

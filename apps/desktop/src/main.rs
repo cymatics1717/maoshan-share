@@ -484,6 +484,7 @@ fn main() {
         });
     }
     ui.set_device_name(settings.device_name.clone().into());
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_router_endpoint(settings.router_endpoint.clone().into());
     ui.set_download_dir(settings.download_dir.clone().into());
 
@@ -493,6 +494,7 @@ fn main() {
     let history_state: Arc<Mutex<Vec<HistoryEntry>>> = Arc::new(Mutex::new(load_history()));
     refresh_history_model(&ui, &history_state.lock().unwrap());
     let local_device: Arc<Mutex<Option<DeviceInfo>>> = Arc::new(Mutex::new(None));
+    let devices_state: Arc<Mutex<Vec<DeviceInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let invite_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let settings_state: Arc<Mutex<Settings>> = Arc::new(Mutex::new(settings.clone()));
     let local_seen = Arc::new(AtomicBool::new(false));
@@ -505,6 +507,7 @@ fn main() {
         let success_path_ev = success_path.clone();
         let history_ev = history_state.clone();
         let local_ev = local_device.clone();
+        let devices_ev = devices_state.clone();
         let invite_ev = invite_text.clone();
         let settings_ev = settings_state.clone();
         let seen_ev = local_seen.clone();
@@ -517,6 +520,7 @@ fn main() {
                 let success_path_ev = success_path_ev.clone();
                 let history_ev = history_ev.clone();
                 let local_ev = local_ev.clone();
+                let devices_ev = devices_ev.clone();
                 let invite_ev = invite_ev.clone();
                 let settings_ev = settings_ev.clone();
                 let seen_ev = seen_ev.clone();
@@ -589,6 +593,7 @@ fn main() {
                             *local_ev.lock().unwrap() = Some(d);
                         }
                         EngineEvent::Devices(list) => {
+                            *devices_ev.lock().unwrap() = list.clone();
                             // Show an IP this device can actually reach the
                             // peer on (same-subnet lane / router / global
                             // IPv6), not the first announced address, which
@@ -906,6 +911,16 @@ fn main() {
     }
     {
         let weak = ui.as_weak();
+        ui.on_screenshot(move || {
+            let Some(ui_) = weak.upgrade() else { return };
+            // Screen capture to send is implemented on Android
+            // (MediaProjection); on desktop use the OS screenshot
+            // tool, then 选择文件 / 剪贴板内容.
+            ui_.set_status_text("桌面端请用系统截图后选择文件或剪贴板内容发送".into());
+        });
+    }
+    {
+        let weak = ui.as_weak();
         let selected = selected.clone();
         ui.on_pick_clipboard(move || {
             let Some(ui_) = weak.upgrade() else { return };
@@ -1117,6 +1132,97 @@ fn main() {
                 Ok(()) => ui_.set_status_text("邀请链接已复制".into()),
                 Err(e) => ui_.set_status_text(format!("复制失败：{e}").into()),
             }
+        });
+    }
+    {
+        // Card copy icons: plain-text cards are not selectable, so each
+        // card with an expand affordance carries a copy icon that lands
+        // its key text on the system clipboard.
+        fn write_clip(text: &str) -> Result<(), String> {
+            arboard::Clipboard::new()
+                .and_then(|mut c| c.set_text(text.to_string()))
+                .map_err(|e| e.to_string())
+        }
+        fn report(ui_: &MainWindow, text: &str) {
+            if text.trim().is_empty() {
+                ui_.set_status_text("暂无可复制的内容".into());
+            } else {
+                match write_clip(text) {
+                    Ok(()) => ui_.set_status_text("已复制到剪贴板".into()),
+                    Err(e) => ui_.set_status_text(format!("复制失败：{e}").into()),
+                }
+            }
+        }
+        let weak = ui.as_weak();
+        ui.on_copy_text(move |text| {
+            let Some(ui_) = weak.upgrade() else { return };
+            report(&ui_, &text.to_string());
+        });
+        let weak = ui.as_weak();
+        ui.on_copy_local_info(move || {
+            use slint::Model as _;
+            let Some(ui_) = weak.upgrade() else { return };
+            let mut parts: Vec<String> = Vec::new();
+            let name = ui_.get_device_name().to_string();
+            if !name.is_empty() {
+                parts.push(name);
+            }
+            let model = ui_.get_device_model().to_string();
+            if !model.is_empty() {
+                parts.push(model);
+            }
+            let lines = ui_.get_network_info_lines();
+            for i in 0..lines.row_count() {
+                if let Some(s) = lines.row_data(i) {
+                    parts.push(s.to_string());
+                }
+            }
+            let fp = ui_.get_fingerprint().to_string();
+            if !fp.is_empty() {
+                parts.push(format!("设备指纹（SHA-256）：{fp}"));
+            }
+            report(&ui_, &parts.join("\n"));
+        });
+        let weak = ui.as_weak();
+        let devices = devices_state.clone();
+        ui.on_copy_peer(move |id| {
+            let Some(ui_) = weak.upgrade() else { return };
+            let id = id.to_string();
+            let text = {
+                let list = devices.lock().unwrap();
+                match list.iter().find(|d| d.id == id) {
+                    Some(d) => {
+                        let mut p = vec![format!("{}\n{}", d.name, d.model)];
+                        if !d.ips.is_empty() {
+                            p.push(format!("IP地址：{}", d.ips.join(", ")));
+                        }
+                        if !d.endpoints.is_empty() {
+                            p.push(format!("端点：\n{}", d.endpoints.join("\n")));
+                        }
+                        p.push(format!("设备指纹（SHA-256）：{}", d.fingerprint));
+                        p.join("\n")
+                    }
+                    None => String::new(),
+                }
+            };
+            if text.is_empty() {
+                ui_.set_status_text("未找到该设备".into());
+            } else {
+                report(&ui_, &text);
+            }
+        });
+        let weak = ui.as_weak();
+        ui.on_copy_history(move || {
+            use slint::Model as _;
+            let Some(ui_) = weak.upgrade() else { return };
+            let items = ui_.get_history();
+            let mut rows: Vec<String> = Vec::new();
+            for i in 0..items.row_count() {
+                if let Some(r) = items.row_data(i) {
+                    rows.push(format!("{} {} {} {}", r.direction, r.peer, r.detail, r.meta));
+                }
+            }
+            report(&ui_, &rows.join("\n"));
         });
     }
     {
