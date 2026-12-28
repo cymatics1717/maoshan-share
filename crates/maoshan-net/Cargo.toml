@@ -1,0 +1,39 @@
+[package]
+name = "maoshan-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zenoh transport engine for Maoshan Share: discovery, handshake, encrypted transfer"
+
+[dependencies]
+maoshan-core = { path = "../maoshan-core" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+anyhow.workspace = true
+
+# Windows enumerates adapters via GetAdaptersAddresses (see nic.rs) to
+# avoid pnet's Packet.dll (WinPcap/Npcap) runtime dependency. WASM has
+# no interfaces to enumerate (empty list) and no multi-threaded Tokio
+# (mio does not support wasm32-unknown-unknown), hence minimal features.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zenoh = "1.10"
+tokio.workspace = true
+
+[target.'cfg(not(any(windows, target_arch = "wasm32")))'.dependencies]
+pnet_datalink = "0.35"
+ipnetwork = "0.20"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+# Zenoh's default transports (tcp/udp/quic/tls) pull mio/tokio-net,
+# which cannot build for wasm32-unknown-unknown; the browser client
+# only speaks WebSocket to zenohd.
+zenoh = { version = "1.10", default-features = false, features = ["transport_ws"] }
+
+[features]
+default = []
+serial = ["maoshan-core/serial"]

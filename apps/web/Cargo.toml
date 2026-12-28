@@ -1,0 +1,31 @@
+# Web shell (standalone workspace; built only for wasm32-unknown-unknown
+# via scripts/build-web.sh). Connects to zenohd over WebSocket in
+# client mode; no LAN multicast in the browser.
+[workspace]
+
+[package]
+name = "maoshan-web"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Maoshan Share web app (Slint UI, Zenoh over WebSocket)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+maoshan-core = { path = "../../crates/maoshan-core" }
+maoshan-net = { path = "../../crates/maoshan-net" }
+slint = "1.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+dirs = "6"
+qrcode = "0.14"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4"] }
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Location", "Window"] }
+
+[build-dependencies]
+slint-build = "1.19"

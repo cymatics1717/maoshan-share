@@ -1,0 +1,29 @@
+# Android shell (standalone workspace on purpose: built only for
+# aarch64-linux-android via the NDK, see scripts/build-android-apk.sh).
+[workspace]
+
+[package]
+name = "maoshan-android"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Maoshan Share Android app (Slint UI, Zenoh transport)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+maoshan-core = { path = "../../crates/maoshan-core" }
+maoshan-net = { path = "../../crates/maoshan-net" }
+slint = { version = "1.19", features = ["backend-android-activity-06"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs"] }
+dirs = "6"
+qrcode = "0.14"
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+slint-build = "1.19"
+cc = "1"

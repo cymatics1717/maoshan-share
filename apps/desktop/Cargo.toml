@@ -1,0 +1,35 @@
+[package]
+name = "maoshan-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Maoshan Share desktop app (Slint UI, Zenoh transport)"
+
+[dependencies]
+maoshan-core = { path = "../../crates/maoshan-core" }
+maoshan-net = { path = "../../crates/maoshan-net" }
+slint = { version = "1.19", features = ["unstable-fontique-012"] }
+# Enable fontique's dlopen fontconfig path so Linux cross-builds
+# (musl via zigbuild) need no fontconfig sysroot at link time;
+# libfontconfig.so.1 is dlopen'ed at runtime on the target.
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+dirs = "6"
+rfd = "0.15"
+arboard = "3"
+png = "0.18"
+qrcode = "0.14"
+chrono = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+
+[dev-dependencies]
+i-slint-backend-testing = { version = "1.19", features = ["renderer-software"] }
+
+[build-dependencies]
+slint-build = "1.19"

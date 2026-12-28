@@ -1,0 +1,28 @@
+# iOS shell (standalone workspace; built only for *-apple-ios* targets
+# via scripts/build-ios-sim.sh).
+[workspace]
+
+[package]
+name = "maoshan-ios"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Maoshan Share iOS app (Slint UI, Zenoh transport)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+maoshan-core = { path = "../../crates/maoshan-core" }
+maoshan-net = { path = "../../crates/maoshan-net" }
+slint = "1.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs"] }
+dirs = "6"
+qrcode = "0.14"
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+slint-build = "1.19"

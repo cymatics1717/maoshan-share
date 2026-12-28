@@ -1,0 +1,18 @@
+// Maoshan Share zenohd router example (cross-LAN / WAN relay).
+// Run: zenohd --config deploy/zenohd.json5
+// Then on each device enable "via zenohd" with endpoint tcp://<this-host>:7447
+// (or scan the QR invite). Clients use client mode; the router interconnects
+// them over the same keyspace maoshan/v1/**.
+{
+  mode: "router",
+  listen: {
+    endpoints: [
+      "tcp/0.0.0.0:7447",   // native clients
+      "ws/0.0.0.0:10000",   // Web clients
+    ],
+  },
+  scouting: {
+    multicast: { enabled: false },
+    gossip: { enabled: true },
+  },
+}

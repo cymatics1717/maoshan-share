@@ -1,0 +1,6 @@
+target/
+.DS_Store
+dist/
+apps/ios/build/
+apps/android/build-apk/
+apps/android/build-apk-test/
