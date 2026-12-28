@@ -135,8 +135,9 @@ fn raw_local_addresses() -> Vec<IpAddr> {
                 if !sa.sockaddr.is_null() && sa.sockaddr_len >= 2 {
                     // sockaddr: sin6_family/sin_family, then sin_port;
                     // v4 addr at offset 4, v6 addr at offset 8.
-                    let bytes =
-                        unsafe { std::slice::from_raw_parts(sa.sockaddr, sa.sockaddr_len as usize) };
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(sa.sockaddr, sa.sockaddr_len as usize)
+                    };
                     match u16::from_ne_bytes([bytes[0], bytes[1]]) {
                         AF_INET if bytes.len() >= 8 => out.push(IpAddr::V4(Ipv4Addr::new(
                             bytes[4], bytes[5], bytes[6], bytes[7],

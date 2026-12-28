@@ -84,6 +84,7 @@
 | macOS | `MaoshanShare-macos-x64.zip`，解压得到 `MaoshanShare.app`，拖入应用程序后打开（首次会提示允许「本地网络」访问，点允许） |
 | Linux（Ubuntu/Debian 等 glibc 系统，推荐） | `MaoshanShare-linux-x64.zip`，解压后运行 `./MaoshanShare-linux-x64` |
 | Linux（Alpine/musl 系统） | `MaoshanShare-linux-x64-musl.zip`，功能同上（注意在 Ubuntu 上该版无法加载图形库，最佳在 musl 系统运行） |
+| Linux aarch64（麒麟 V10 等 ARM64 glibc 系统） | 在 ARM64 设备上按下方源码构建生成 `target/release/maoshan-desktop` 后运行；已在麒麟 V10 SP1（飞腾 D2000 + 景嘉微显卡）实测可用 |
 | Windows | `MaoshanShare-windows-x64.zip`，解压运行 `MaoshanShare.exe` |
 | Android | `MaoshanShare-android.apk`，在手机上安装打开（调试签名） |
 | iOS | `MaoshanShare-ios-sim.zip`（模拟器版，解压后用 `xcrun simctl install booted MaoshanShare.app` 安装） |
@@ -101,6 +102,11 @@ Linux 版需要系统自带 Wayland/X11、字体配置等常见桌面库（Ubunt
 - **Linux 窗口打不开（提示无后端/图书馆加载失败）**：多半误用了 musl 版在
   Ubuntu 上运行，请改用 glibc 版 `MaoshanShare-linux-x64`；
   无图形界面环境（SSH/容器）请用 `xvfb-run -a ./MaoshanShare-linux-x64`。
+- **Linux aarch64 窗口无反应（飞腾 + 景嘉微显卡）**：该机 ftg340 驱动的
+  OpenGL 刷帧会挂死（连系统合成器都会卡住），请用软件渲染启动：
+  `SLINT_BACKEND=software ./target/release/maoshan-desktop`；桌面合成器也请切到
+  XRender（`ukui-kwinrc` 里 `Backend=XRender`，或运行景嘉微自带脚本
+  `/opt/mwv207/usr/sbin/set-kwin-composite.sh XRender`）。
 - **文件传到哪里了**：默认在系统的「下载/MaoshanShare」文件夹，接收成功时会自动
   在文件管理器中定位；可在设置里改下载目录。
 
@@ -114,6 +120,9 @@ Linux 版需要系统自带 Wayland/X11、字体配置等常见桌面库（Ubunt
 
 # Linux x64（一次生成 glibc 与 musl 两个版本到 dist/）
 ./scripts/build-linux-x64.sh            # 产物：dist/MaoshanShare-linux-x64{,-musl}
+
+# Linux aarch64（在 ARM64 设备上直接构建）
+cargo build --release                   # 产物：target/release/maoshan-desktop
 
 # Android APK（需要 Android SDK/NDK 与 JDK）
 ./scripts/build-android-apk.sh          # 产物：dist/MaoshanShare-android.apk

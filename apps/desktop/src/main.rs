@@ -193,11 +193,7 @@ fn refresh_chat_messages(ui: &MainWindow, msgs: &[ChatMessage], own_id: &str, ta
             mine: m.from_id == own_id,
             sender: m.from_name.clone().into(),
             time: chrono::DateTime::from_timestamp_millis(m.ts_ms)
-                .map(|t| {
-                    t.with_timezone(&chrono::Local)
-                        .format("%H:%M")
-                        .to_string()
-                })
+                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
                 .unwrap_or_default()
                 .into(),
         })
@@ -519,28 +515,33 @@ fn main() {
     // selection into the system clipboard (debounced while dragging).
     {
         let generation = Arc::new(AtomicU64::new(0));
-        ui.global::<AutoCopy>().on_selection_changed(move |text, anchor, cursor| {
-            let Ok(anchor) = usize::try_from(anchor) else { return };
-            let Ok(cursor) = usize::try_from(cursor) else { return };
-            let (lo, hi) = (anchor.min(cursor), anchor.max(cursor));
-            if lo == hi {
-                return;
-            }
-            let Some(selected) = text.get(lo..hi).map(|s| s.to_string()) else {
-                return;
-            };
-            let gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let generation = generation.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                if generation.load(Ordering::SeqCst) != gen {
-                    return; // superseded by a newer selection position
+        ui.global::<AutoCopy>()
+            .on_selection_changed(move |text, anchor, cursor| {
+                let Ok(anchor) = usize::try_from(anchor) else {
+                    return;
+                };
+                let Ok(cursor) = usize::try_from(cursor) else {
+                    return;
+                };
+                let (lo, hi) = (anchor.min(cursor), anchor.max(cursor));
+                if lo == hi {
+                    return;
                 }
-                if let Ok(mut clip) = arboard::Clipboard::new() {
-                    let _ = clip.set_text(selected);
-                }
+                let Some(selected) = text.get(lo..hi).map(|s| s.to_string()) else {
+                    return;
+                };
+                let gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let generation = generation.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if generation.load(Ordering::SeqCst) != gen {
+                        return; // superseded by a newer selection position
+                    }
+                    if let Ok(mut clip) = arboard::Clipboard::new() {
+                        let _ = clip.set_text(selected);
+                    }
+                });
             });
-        });
     }
     ui.set_device_name(settings.device_name.clone().into());
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
@@ -613,9 +614,7 @@ fn main() {
                                 }
                                 if let Some(ep) = d.endpoints.first() {
                                     lines.push(format!("zenohd 路由：{ep}"));
-                                    ui.set_network_summary(
-                                        format!("zenohd 路由 · {ep}").into(),
-                                    );
+                                    ui.set_network_summary(format!("zenohd 路由 · {ep}").into());
                                 } else {
                                     ui.set_network_summary("zenohd 路由".into());
                                 }
@@ -674,12 +673,7 @@ fn main() {
                                 .lock()
                                 .unwrap()
                                 .as_ref()
-                                .map(|d| {
-                                    d.ips
-                                        .iter()
-                                        .filter_map(|s| s.parse().ok())
-                                        .collect()
-                                })
+                                .map(|d| d.ips.iter().filter_map(|s| s.parse().ok()).collect())
                                 .unwrap_or_default();
                             let rows: Vec<DeviceItem> = list
                                 .iter()
@@ -689,8 +683,7 @@ fn main() {
                                     // the peer has several (e.g. Wi-Fi +
                                     // Ethernet on our LAN); expanding
                                     // the card shows the unelided list.
-                                    let reachable =
-                                        maoshan_net::reachable_ips(&local_ips, d);
+                                    let reachable = maoshan_net::reachable_ips(&local_ips, d);
                                     let ip_display = if reachable.is_empty() {
                                         ip.clone()
                                     } else {
@@ -707,10 +700,7 @@ fn main() {
                                         if reachable.is_empty() {
                                             vec![ip.clone().into()]
                                         } else {
-                                            reachable
-                                                .iter()
-                                                .map(|i| i.to_string().into())
-                                                .collect()
+                                            reachable.iter().map(|i| i.to_string().into()).collect()
                                         };
                                     let endpoints: Vec<slint::SharedString> =
                                         d.endpoints.iter().cloned().map(Into::into).collect();
@@ -738,8 +728,7 @@ fn main() {
                                             reachable_ips,
                                         ))
                                         .into(),
-                                        endpoints: Rc::new(slint::VecModel::from(endpoints))
-                                            .into(),
+                                        endpoints: Rc::new(slint::VecModel::from(endpoints)).into(),
                                         via_router: d.via_router,
                                     }
                                 })
@@ -798,8 +787,7 @@ fn main() {
                                     // Directly put the received content on
                                     // the system clipboard: PNG image when
                                     // the payload is an image, text otherwise.
-                                    let is_png =
-                                        display_name.to_lowercase().ends_with(".png");
+                                    let is_png = display_name.to_lowercase().ends_with(".png");
                                     let result: Result<(), String> = (|| {
                                         if is_png {
                                             let bytes = std::fs::read(&saved_path)
@@ -822,7 +810,8 @@ fn main() {
                                                 .and_then(|mut c| c.set_text(text))
                                                 .map_err(|e| e.to_string())
                                         }
-                                    })();
+                                    })(
+                                    );
                                     match result {
                                         Ok(()) => {
                                             clip_log(&format!(
@@ -1050,9 +1039,7 @@ fn main() {
                 }
                 Err(e) => {
                     clip_log(&format!("pick_clipboard err: {e}"));
-                    ui_.set_status_text(
-                        format!("剪贴板为空或无文本/图片内容（{e}）").into(),
-                    );
+                    ui_.set_status_text(format!("剪贴板为空或无文本/图片内容（{e}）").into());
                 }
             }
         });
@@ -1300,7 +1287,10 @@ fn main() {
             let mut rows: Vec<String> = Vec::new();
             for i in 0..items.row_count() {
                 if let Some(r) = items.row_data(i) {
-                    rows.push(format!("{} {} {} {}", r.direction, r.peer, r.detail, r.meta));
+                    rows.push(format!(
+                        "{} {} {} {}",
+                        r.direction, r.peer, r.detail, r.meta
+                    ));
                 }
             }
             report(&ui_, &rows.join("\n"));

@@ -19,7 +19,9 @@ use maoshan_core::model::{
     AckNotice, ChatMessage, DeviceInfo, DoneNotice, HelloReply, NackNotice, ProgressNotice,
     ShareItem, ShareKind, SignedDeviceInfo, TransferMeta,
 };
-use maoshan_core::protocol::{keys, stage, unpack_folder_tar};
+use maoshan_core::protocol::{
+    collect_folder_files, keys, sha256_of_files, stage, unpack_folder_tar, FolderFile,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -336,18 +338,15 @@ pub fn display_ip(local_ips: &[std::net::IpAddr], peer: &DeviceInfo) -> String {
             }
         }
     }
-    let peer_ips: Vec<IpAddr> = peer
-        .ips
-        .iter()
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let peer_ips: Vec<IpAddr> = peer.ips.iter().filter_map(|s| s.parse().ok()).collect();
     let local_has_global_v6 = local_ips
         .iter()
         .any(|ip| matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000));
     if local_has_global_v6 {
-        if let Some(ip) = peer_ips.iter().find(|ip| {
-            matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000)
-        }) {
+        if let Some(ip) = peer_ips
+            .iter()
+            .find(|ip| matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000))
+        {
             return ip.to_string();
         }
     }
@@ -382,10 +381,7 @@ pub fn display_ip(local_ips: &[std::net::IpAddr], peer: &DeviceInfo) -> String {
 /// them the same tiers are evaluated at IP layer only (the router
 /// carries the transport, the listed addresses are the host's
 /// routable addresses).
-pub fn reachable_ips(
-    local_ips: &[std::net::IpAddr],
-    peer: &DeviceInfo,
-) -> Vec<std::net::IpAddr> {
+pub fn reachable_ips(local_ips: &[std::net::IpAddr], peer: &DeviceInfo) -> Vec<std::net::IpAddr> {
     use std::net::IpAddr;
     let mut out: Vec<IpAddr> = Vec::new();
     let mut push = |ip: IpAddr, out: &mut Vec<IpAddr>| {
@@ -425,9 +421,9 @@ pub fn reachable_ips(
             push(rip, &mut out);
         }
     }
-    let local_has_global_v6 = local_ips.iter().any(|ip| {
-        matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000)
-    });
+    let local_has_global_v6 = local_ips
+        .iter()
+        .any(|ip| matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000));
     if local_has_global_v6 {
         for &(rip, ep_ok) in &candidates {
             let is_global = matches!(&rip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000);
@@ -526,7 +522,11 @@ fn pick_multicast_ip(
     default_src: Option<std::net::IpAddr>,
 ) -> Option<std::net::IpAddr> {
     use std::net::IpAddr;
-    let usable: Vec<IpAddr> = ips.iter().copied().filter(|ip| usable_unicast(ip)).collect();
+    let usable: Vec<IpAddr> = ips
+        .iter()
+        .copied()
+        .filter(|ip| usable_unicast(ip))
+        .collect();
     if let Some(src) = default_src {
         if usable.contains(&src) && !is_cgnat(&src) {
             return Some(src);
@@ -557,9 +557,10 @@ fn pick_multicast_ip(
         return Some(ip);
     }
     // Global unicast IPv6 (2000::/3), skipping ULA like Tailscale's fd7a::/48.
-    if let Some(ip) = usable.iter().find(|ip| {
-        matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000)
-    }) {
+    if let Some(ip) = usable
+        .iter()
+        .find(|ip| matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000))
+    {
         return Some(*ip);
     }
     usable.first().copied()
@@ -995,7 +996,9 @@ impl Engine {
             return;
         }
         for id in &stale {
-            eprintln!("[maoshan] device {id} gone (no answer within {DEVICE_SEEN_TTL:?}) - removed");
+            eprintln!(
+                "[maoshan] device {id} gone (no answer within {DEVICE_SEEN_TTL:?}) - removed"
+            );
             self.devices.lock().await.remove(id);
             self.last_seen.lock().await.remove(id);
         }
@@ -1320,6 +1323,239 @@ impl Engine {
             )
             .await;
 
+        // Folder streaming (manifest): recursively recreate the tree and
+        // write the concatenated stream split by manifest sizes. No tar.
+        if meta.kind == ShareKind::Folder && (!meta.manifest.is_empty() || meta.total_bytes == 0) {
+            let dir = self.config.download_dir.clone();
+            let _ = std::fs::create_dir_all(&dir);
+            let root_name = std::path::Path::new(&meta.display_name)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "folder".into());
+            let root = dir.join(&root_name);
+            let mut writers: Vec<(std::fs::File, u64)> = Vec::new();
+            let mut setup_err: Option<String> = None;
+            if let Err(e) = std::fs::create_dir_all(&root) {
+                setup_err = Some(e.to_string());
+            }
+            if setup_err.is_none() {
+                for entry in &meta.manifest {
+                    let mut rel = PathBuf::new();
+                    for comp in std::path::Path::new(&entry.name).components() {
+                        if let std::path::Component::Normal(os) = comp {
+                            rel.push(os);
+                        }
+                    }
+                    if rel.as_os_str().is_empty() {
+                        rel.push(format!("file-{}", writers.len()));
+                    }
+                    let dest = root.join(&rel);
+                    if let Some(parent) = dest.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::File::create(&dest) {
+                        Ok(f) => writers.push((f, entry.size)),
+                        Err(e) => {
+                            setup_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = setup_err {
+                let _ = std::fs::remove_dir_all(&root);
+                let _ = session
+                    .put(
+                        keys::ack(&tid),
+                        serde_json::to_vec(&AckNotice {
+                            tid: tid.clone(),
+                            ok: false,
+                            error: Some(format!("创建接收文件夹失败: {e}")),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+                self.emit(EngineEvent::Failed {
+                    tid: Some(tid.clone()),
+                    message: format!("创建接收文件夹失败: {e}"),
+                });
+                return;
+            }
+            let total = meta.chunk_count.max(1);
+            let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut next_write: u32 = 0;
+            let mut written: u32 = 0;
+            let mut cur_idx: usize = 0;
+            let mut hasher = Sha256::new();
+            self.emit(EngineEvent::Progress {
+                tid: tid.clone(),
+                label: format!("接收 {}", meta.display_name),
+                done_chunks: 0,
+                total_chunks: total,
+            });
+            let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+            let mut failed: Option<String> = None;
+            'stream: while written < total {
+                tokio::select! {
+                    biased;
+                    maybe_done = async {
+                        match &done_sub {
+                            Some(s) => s.recv_async().await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if maybe_done.is_some() {
+                            let missing: Vec<u32> = (next_write..total)
+                                .filter(|s| !pending.contains_key(s))
+                                .collect();
+                            if !missing.is_empty() {
+                                let _ = session
+                                    .put(
+                                        keys::nack(&tid),
+                                        serde_json::to_vec(&NackNotice {
+                                            tid: tid.clone(),
+                                            missing,
+                                        })
+                                        .unwrap_or_default(),
+                                    )
+                                    .await;
+                            }
+                            idle_deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(180);
+                        }
+                    }
+                    chunk_res = tokio::time::timeout_at(idle_deadline, chunk_sub.recv_async()) => {
+                        let sample = match chunk_res {
+                            Ok(Ok(s)) => s,
+                            _ => {
+                                failed = Some(format!(
+                                    "接收 {} 超时（已收到 {written}/{total} 块）",
+                                    meta.display_name
+                                ));
+                                break 'stream;
+                            }
+                        };
+                        idle_deadline =
+                            tokio::time::Instant::now() + Duration::from_secs(180);
+                        let payload = sample.payload().to_bytes();
+                        if payload.len() < 4 {
+                            continue;
+                        }
+                        let seq =
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                        match decrypt_chunk(&session_key, &tid, seq, &payload[4..]) {
+                            Ok(pt) => {
+                                if seq >= next_write {
+                                    pending.insert(seq, pt);
+                                }
+                            }
+                            Err(e) => {
+                                failed = Some(e.to_string());
+                                break 'stream;
+                            }
+                        }
+                        while let Some(pt) = pending.remove(&next_write) {
+                            hasher.update(&pt);
+                            let mut rest: &[u8] = &pt;
+                            while !rest.is_empty() {
+                                if cur_idx >= writers.len() {
+                                    rest = &[];
+                                    break;
+                                }
+                                if writers[cur_idx].1 == 0 {
+                                    cur_idx += 1;
+                                    continue;
+                                }
+                                let take =
+                                    std::cmp::min(writers[cur_idx].1 as usize, rest.len());
+                                if writers[cur_idx].0.write_all(&rest[..take]).is_err() {
+                                    failed = Some("写入下载文件失败".into());
+                                    break 'stream;
+                                }
+                                writers[cur_idx].1 -= take as u64;
+                                rest = &rest[take..];
+                                if writers[cur_idx].1 == 0 {
+                                    cur_idx += 1;
+                                }
+                            }
+                            next_write += 1;
+                            written += 1;
+                        }
+                        if failed.is_some() {
+                            break 'stream;
+                        }
+                        if written > 0 && written % 8 == 0 {
+                            let _ = session
+                                .put(
+                                    keys::progress(&tid),
+                                    serde_json::to_vec(&ProgressNotice {
+                                        tid: tid.clone(),
+                                        received: written,
+                                    })
+                                    .unwrap_or_default(),
+                                )
+                                .await;
+                        }
+                        self.emit(EngineEvent::Progress {
+                            tid: tid.clone(),
+                            label: format!("接收 {}", meta.display_name),
+                            done_chunks: written + pending.len() as u32,
+                            total_chunks: total,
+                        });
+                    }
+                }
+            }
+            drop(writers);
+            if let Some(msg) = failed {
+                let _ = std::fs::remove_dir_all(&root);
+                self.emit(EngineEvent::Failed {
+                    tid: Some(tid.clone()),
+                    message: msg,
+                });
+                return;
+            }
+            let digest = hex::encode(hasher.finalize());
+            if digest != meta.sha256 {
+                let _ = std::fs::remove_dir_all(&root);
+                let _ = session
+                    .put(
+                        keys::ack(&tid),
+                        serde_json::to_vec(&AckNotice {
+                            tid: tid.clone(),
+                            ok: false,
+                            error: Some(format!("sha256 不一致: got {digest}")),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+                self.emit(EngineEvent::Failed {
+                    tid: Some(tid.clone()),
+                    message: format!("接收 {} 校验失败（文件损坏）", meta.display_name),
+                });
+                return;
+            }
+            let _ = session
+                .put(
+                    keys::ack(&tid),
+                    serde_json::to_vec(&AckNotice {
+                        tid: tid.clone(),
+                        ok: true,
+                        error: None,
+                    })
+                    .unwrap_or_default(),
+                )
+                .await;
+            self.emit(EngineEvent::Completed {
+                tid: tid.clone(),
+                kind: meta.kind,
+                saved_path: root,
+                from_name: meta.from_name.clone(),
+                display_name: meta.display_name.clone(),
+                total_bytes: meta.total_bytes,
+            });
+            return;
+        }
+
         let dir = self.config.download_dir.clone();
         let _ = std::fs::create_dir_all(&dir);
         let part_path = dir.join(format!(".maoshan-incoming-{tid}.part"));
@@ -1552,37 +1788,119 @@ impl Engine {
             .unwrap_or_else(|| device_id.clone());
 
         for item in items {
-            let staged_result = {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    tokio::task::spawn_blocking({
-                        let item = item.clone();
-                        move || stage(&item)
-                    })
-                    .await
+            self.emit(EngineEvent::Status(format!(
+                "正在准备「{}」…",
+                item.display_name()
+            )));
+            let mut staged: Option<maoshan_core::protocol::StagedPayload> = None;
+            let mut folder_files: Option<Vec<FolderFile>> = None;
+            let mut manifest: Vec<maoshan_core::model::ManifestEntry> = Vec::new();
+            let (kind, display_name, total_bytes, sha256) = match &item {
+                ShareItem::Folder(root) => {
+                    // Streamed folder transfer: recursively collect files,
+                    // hash their concatenation, no temporary tar archive.
+                    let root = root.clone();
+                    let folder_name = root
+                        .file_name()
+                        .map(|x| x.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "folder".into());
+                    let prepared = {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            tokio::task::spawn_blocking(move || {
+                                let files = collect_folder_files(&root);
+                                let sha = sha256_of_files(&files)?;
+                                Ok::<_, maoshan_core::CoreError>((files, sha))
+                            })
+                            .await
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let files = collect_folder_files(&root);
+                            Ok(Ok((
+                                files.clone(),
+                                sha256_of_files(&files).unwrap_or_default(),
+                            )))
+                        }
+                    };
+                    match prepared {
+                        Ok(Ok((files, sha))) => {
+                            let total: u64 = files.iter().map(|f| f.size).sum();
+                            manifest = files
+                                .iter()
+                                .map(|f| maoshan_core::model::ManifestEntry {
+                                    name: f.rel.clone(),
+                                    size: f.size,
+                                })
+                                .collect();
+                            let name = folder_name;
+                            folder_files = Some(files);
+                            (ShareKind::Folder, name, total, sha)
+                        }
+                        Ok(Err(e)) => {
+                            self.emit(EngineEvent::Failed {
+                                tid: None,
+                                message: format!("准备发送失败: {e}"),
+                            });
+                            continue;
+                        }
+                        Err(e) => {
+                            self.emit(EngineEvent::Failed {
+                                tid: None,
+                                message: format!("准备发送失败: {e}"),
+                            });
+                            continue;
+                        }
+                    }
                 }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    Ok(stage(&item))
+                _ => {
+                    let staged_result = {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            tokio::task::spawn_blocking({
+                                let item = item.clone();
+                                move || stage(&item)
+                            })
+                            .await
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            Ok(stage(&item))
+                        }
+                    };
+                    match staged_result {
+                        Ok(Ok(s)) => {
+                            let v = (
+                                s.kind,
+                                s.display_name.clone(),
+                                s.total_bytes,
+                                s.sha256.clone(),
+                            );
+                            staged = Some(s);
+                            v
+                        }
+                        Ok(Err(e)) => {
+                            self.emit(EngineEvent::Failed {
+                                tid: None,
+                                message: format!("准备发送失败: {e}"),
+                            });
+                            continue;
+                        }
+                        Err(e) => {
+                            self.emit(EngineEvent::Failed {
+                                tid: None,
+                                message: format!("准备发送失败: {e}"),
+                            });
+                            continue;
+                        }
+                    }
                 }
             };
-            let staged = match staged_result {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    self.emit(EngineEvent::Failed {
-                        tid: None,
-                        message: format!("准备发送失败: {e}"),
-                    });
-                    continue;
-                }
-                Err(e) => {
-                    self.emit(EngineEvent::Failed {
-                        tid: None,
-                        message: format!("准备发送失败: {e}"),
-                    });
-                    continue;
-                }
-            };
+            let cleanup_paths: Vec<PathBuf> = staged
+                .as_ref()
+                .map(|s| s.cleanup.clone())
+                .unwrap_or_default();
+            let staged_path: Option<PathBuf> = staged.as_ref().map(|s| s.path.clone());
 
             let tid = uuid::Uuid::new_v4().to_string();
             let eph = match EphemeralKey::generate() {
@@ -1596,20 +1914,21 @@ impl Engine {
                 }
             };
             let total_chunks =
-                ((staged.total_bytes + CHUNK_SIZE as u64 - 1) / CHUNK_SIZE as u64).max(1) as u32;
+                ((total_bytes + CHUNK_SIZE as u64 - 1) / CHUNK_SIZE as u64).max(1) as u32;
             let mut meta = TransferMeta {
                 tid: tid.clone(),
                 from_id: self.config.device_id.clone(),
                 from_name: self.config.device_name.clone(),
                 from_fingerprint: self.identity.fingerprint(),
                 from_identity_pubkey: self.identity.public_key_b64(),
-                kind: staged.kind,
-                display_name: staged.display_name.clone(),
-                total_bytes: staged.total_bytes,
+                kind,
+                display_name: display_name.clone(),
+                total_bytes,
                 chunk_count: total_chunks,
-                sha256: staged.sha256.clone(),
+                sha256: sha256.clone(),
                 ephemeral_pubkey: eph.public_b64(),
                 signature: String::new(),
+                manifest: manifest.clone(),
             };
             meta.signature = self.identity.sign(&meta.canonical_bytes());
 
@@ -1620,7 +1939,7 @@ impl Engine {
                         tid: Some(tid),
                         message: e.to_string(),
                     });
-                    cleanup(&staged.cleanup);
+                    cleanup(&cleanup_paths);
                     continue;
                 }
             };
@@ -1630,7 +1949,7 @@ impl Engine {
 
             self.emit(EngineEvent::Status(format!(
                 "等待 {} 接受「{}」…",
-                target_name, staged.display_name
+                target_name, display_name
             )));
             let _ = session
                 .put(
@@ -1658,9 +1977,9 @@ impl Engine {
                 _ => {
                     self.emit(EngineEvent::Failed {
                         tid: Some(tid.clone()),
-                        message: format!("{} 未响应「{}」", target_name, staged.display_name),
+                        message: format!("{} 未响应「{}」", target_name, display_name),
                     });
-                    cleanup(&staged.cleanup);
+                    cleanup(&cleanup_paths);
                     continue;
                 }
             };
@@ -1670,11 +1989,11 @@ impl Engine {
                     message: format!(
                         "{} 拒绝了「{}」{}",
                         target_name,
-                        staged.display_name,
+                        display_name,
                         hello.reason.map(|r| format!("（{r}）")).unwrap_or_default()
                     ),
                 });
-                cleanup(&staged.cleanup);
+                cleanup(&cleanup_paths);
                 continue;
             }
             let Some(peer_eph) = hello.ephemeral_pubkey else {
@@ -1682,7 +2001,7 @@ impl Engine {
                     tid: Some(tid.clone()),
                     message: "对方未返回握手密钥".into(),
                 });
-                cleanup(&staged.cleanup);
+                cleanup(&cleanup_paths);
                 continue;
             };
             let session_key = match eph.session_key(&peer_eph, &tid) {
@@ -1692,7 +2011,7 @@ impl Engine {
                         tid: Some(tid.clone()),
                         message: e.to_string(),
                     });
-                    cleanup(&staged.cleanup);
+                    cleanup(&cleanup_paths);
                     continue;
                 }
             };
@@ -1707,7 +2026,7 @@ impl Engine {
             let mut lane_pubs: Vec<Option<zenoh::pubsub::Publisher<'static>>> =
                 vec![session.declare_publisher(keys::chunk_data(&tid)).await.ok()];
             let mut aux_sessions: Vec<zenoh::Session> = Vec::new();
-            if staged.total_bytes >= 4 * 1024 * 1024 {
+            if total_bytes >= 4 * 1024 * 1024 {
                 if let Some(target) = self.devices.lock().await.get(&device_id).cloned() {
                     // Skip the first pair: the main session likely uses it.
                     for (lip, rep) in lane_pairs(&nic::local_addresses(), &target)
@@ -1731,7 +2050,13 @@ impl Engine {
             }
             let lane_count = lane_pubs.len().max(1);
             let send_result: Result<(), String> = async {
-                let mut file = std::fs::File::open(&staged.path).map_err(|e| e.to_string())?;
+                let mut reader: Box<dyn Read + Send> = match &folder_files {
+                    Some(files) => Box::new(ConcatReader::new(files.clone())),
+                    None => Box::new(
+                        std::fs::File::open(staged_path.as_deref().unwrap_or(Path::new("")))
+                            .map_err(|e| e.to_string())?,
+                    ),
+                };
                 let mut buf = vec![0u8; CHUNK_SIZE];
                 let mut last_progress: i64 = -1;
                 let mut window_disabled = false;
@@ -1750,7 +2075,7 @@ impl Engine {
                             _ => window_disabled = true,
                         }
                     }
-                    let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+                    let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
                     let ct = encrypt_chunk(&session_key, &tid, seq, &buf[..n])
                         .map_err(|e| e.to_string())?;
                     let mut msg = Vec::with_capacity(4 + ct.len());
@@ -1778,7 +2103,7 @@ impl Engine {
                     if seq % 8 == 0 || seq + 1 == total_chunks {
                         self.emit(EngineEvent::Progress {
                             tid: tid.clone(),
-                            label: format!("发送 {}", staged.display_name),
+                            label: format!("发送 {}", display_name),
                             done_chunks: seq + 1,
                             total_chunks,
                         });
@@ -1792,12 +2117,12 @@ impl Engine {
                     tid: Some(tid.clone()),
                     message: msg,
                 });
-                cleanup(&staged.cleanup);
+                cleanup(&cleanup_paths);
                 continue;
             }
             self.emit(EngineEvent::Progress {
                 tid: tid.clone(),
-                label: format!("发送 {}", staged.display_name),
+                label: format!("发送 {}", display_name),
                 done_chunks: total_chunks,
                 total_chunks,
             });
@@ -1816,7 +2141,7 @@ impl Engine {
                         keys::done(&tid),
                         serde_json::to_vec(&DoneNotice {
                             tid: tid.clone(),
-                            sha256: staged.sha256.clone(),
+                            sha256: sha256.clone(),
                             chunk_count: total_chunks,
                         })
                         .unwrap_or_default(),
@@ -1865,13 +2190,14 @@ impl Engine {
                     Outcome::Nack(missing) => {
                         // Retransmit missing chunks from the staged file.
                         let resend: Result<(), String> = async {
-                            let mut file =
-                                std::fs::File::open(&staged.path).map_err(|e| e.to_string())?;
                             let mut buf = vec![0u8; CHUNK_SIZE];
                             for seq in missing.clone() {
-                                file.seek(SeekFrom::Start(seq as u64 * CHUNK_SIZE as u64))
-                                    .map_err(|e| e.to_string())?;
-                                let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+                                let n = read_range(
+                                    folder_files.as_deref(),
+                                    staged_path.as_deref(),
+                                    seq as u64 * CHUNK_SIZE as u64,
+                                    &mut buf,
+                                )?;
                                 let ct = encrypt_chunk(&session_key, &tid, seq, &buf[..n])
                                     .map_err(|e| e.to_string())?;
                                 let mut msg = Vec::with_capacity(4 + ct.len());
@@ -1903,17 +2229,17 @@ impl Engine {
             if matches!(outcome, Outcome::Ack(false)) {
                 self.emit(EngineEvent::Failed {
                     tid: Some(tid.clone()),
-                    message: format!("接收端校验失败：{}", staged.display_name),
+                    message: format!("接收端校验失败：{}", display_name),
                 });
-                cleanup(&staged.cleanup);
+                cleanup(&cleanup_paths);
                 continue;
             }
             self.emit(EngineEvent::Sent {
                 tid: tid.clone(),
-                kind: staged.kind,
-                display_name: staged.display_name.clone(),
+                kind: kind,
+                display_name: display_name.clone(),
                 to_name: target_name.clone(),
-                total_bytes: staged.total_bytes,
+                total_bytes: total_bytes,
                 source_path: match &item {
                     ShareItem::File(p) | ShareItem::Folder(p) => p.clone(),
                     _ => PathBuf::new(),
@@ -1921,10 +2247,88 @@ impl Engine {
             });
             self.emit(EngineEvent::Status(format!(
                 "已发送「{}」给 {}",
-                staged.display_name, target_name
+                display_name, target_name
             )));
-            cleanup(&staged.cleanup);
+            cleanup(&cleanup_paths);
         }
+    }
+}
+
+/// Concatenated reader over folder files (streamed folder sending).
+struct ConcatReader {
+    files: Vec<PathBuf>,
+    idx: usize,
+    cur: Option<std::fs::File>,
+}
+
+impl ConcatReader {
+    fn new(files: Vec<FolderFile>) -> Self {
+        ConcatReader {
+            files: files.into_iter().map(|f| f.path).collect(),
+            idx: 0,
+            cur: None,
+        }
+    }
+}
+
+impl Read for ConcatReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.idx >= self.files.len() {
+                return Ok(0);
+            }
+            if self.cur.is_none() {
+                self.cur = Some(std::fs::File::open(&self.files[self.idx])?);
+            }
+            let n = self.cur.as_mut().unwrap().read(buf)?;
+            if n == 0 {
+                self.idx += 1;
+                self.cur = None;
+                continue;
+            }
+            return Ok(n);
+        }
+    }
+}
+
+/// Read `buf.len()` bytes at global `offset` from either a staged single
+/// file or a concatenated folder file list (used for NACK retransmits).
+fn read_range(
+    files: Option<&[FolderFile]>,
+    single: Option<&Path>,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, String> {
+    if let Some(files) = files {
+        let mut remaining = offset;
+        let mut filled = 0usize;
+        for f in files {
+            if remaining >= f.size {
+                remaining -= f.size;
+                continue;
+            }
+            let mut file = std::fs::File::open(&f.path).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(remaining))
+                .map_err(|e| e.to_string())?;
+            while filled < buf.len() {
+                let n = file.read(&mut buf[filled..]).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled >= buf.len() {
+                break;
+            }
+            remaining = 0;
+        }
+        Ok(filled)
+    } else {
+        let mut file =
+            std::fs::File::open(single.unwrap_or(Path::new(""))).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        file.read(buf).map_err(|e| e.to_string())
     }
 }
 

@@ -168,6 +168,63 @@ pub fn stage(item: &ShareItem) -> Result<StagedPayload, crate::CoreError> {
     }
 }
 
+/// One regular file collected from a folder tree for streamed sending.
+#[derive(Debug, Clone)]
+pub struct FolderFile {
+    /// Path relative to the folder root, '/' separators.
+    pub rel: String,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// Collect regular files under `root` (following file symlinks), sorted
+/// by relative path. Directories themselves are implicit in rel paths.
+pub fn collect_folder_files(root: &Path) -> Vec<FolderFile> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(md) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if md.is_dir() {
+                stack.push(path);
+            } else if md.is_file() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(FolderFile {
+                        rel: rel.to_string_lossy().replace('\\', "/"),
+                        size: md.len(),
+                        path,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    out
+}
+
+/// SHA-256 over the concatenation of the given files' contents, in order.
+pub fn sha256_of_files(files: &[FolderFile]) -> Result<String, crate::CoreError> {
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    for f in files {
+        let mut file = std::fs::File::open(&f.path)?;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 /// Unpack a received folder tar into `dest_dir/<name>/`, guarding against
 /// path traversal (tar entries must stay inside the target directory).
 pub fn unpack_folder_tar(

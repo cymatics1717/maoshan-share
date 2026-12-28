@@ -13,25 +13,17 @@ fn register_cjk_font() {
     let Ok(data) = std::fs::read("/tmp/NotoSansSC-subset.ttf") else {
         return; // fall back to system fonts (macOS finds PingFang)
     };
-    let mut collection =
-        fontique::Collection::new(fontique::CollectionOptions::default());
-    let fonts = collection.register_fonts(
-        fontique::Blob::new(std::sync::Arc::new(data)),
-        None,
-    );
+    let mut collection = fontique::Collection::new(fontique::CollectionOptions::default());
+    let fonts = collection.register_fonts(fontique::Blob::new(std::sync::Arc::new(data)), None);
     if !fonts.is_empty() {
-        let key =
-            fontique::FallbackKey::new(fontique::Script::from_bytes(*b"Hani"), None);
+        let key = fontique::FallbackKey::new(fontique::Script::from_bytes(*b"Hani"), None);
         collection.append_fallbacks(key, fonts.iter().map(|x| x.0));
         let _ = slint::fontique_012::set_shared_collection(collection);
     }
 }
 
 fn save_snapshot(ui: &MainWindow, path: &str) {
-    let snap = ui
-        .window()
-        .take_snapshot()
-        .expect("take_snapshot failed");
+    let snap = ui.window().take_snapshot().expect("take_snapshot failed");
     let (w, h) = (snap.width(), snap.height());
     let mut out = Vec::new();
     {
@@ -54,27 +46,20 @@ fn save_snapshot(ui: &MainWindow, path: &str) {
 
 fn main() {
     register_cjk_font();
-    use i_slint_backend_testing::testing_backend::{
-        TestingBackend, TestingBackendOptions,
-    };
-    slint::platform::set_platform(Box::new(TestingBackend::new(
-        TestingBackendOptions {
-            mock_time: false,
-            threading: false,
-            renderer_name: Some("software".into()),
-        },
-    )))
+    use i_slint_backend_testing::testing_backend::{TestingBackend, TestingBackendOptions};
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: false,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
     .expect("set testing platform");
 
     let ui = MainWindow::new().expect("create window");
-    ui.window()
-        .set_size(slint::LogicalSize::new(980.0, 640.0));
+    ui.window().set_size(slint::LogicalSize::new(980.0, 640.0));
     ui.set_device_name("Nifty Feistel".into());
     ui.set_device_model("macOS 15.8.5 Sequoia · x86_64".into());
     ui.set_network_summary("4 个网卡地址".into());
-    ui.set_fingerprint(
-        "e6635267b9e83a3fbe7235d042ca49e5f3852a6a4859ea21af260d0dc07afc0f".into(),
-    );
+    ui.set_fingerprint("e6635267b9e83a3fbe7235d042ca49e5f3852a6a4859ea21af260d0dc07afc0f".into());
     ui.set_status_text("零配置组网已开启（Zenoh 多播/gossip 自动发现，全部网卡）".into());
     ui.set_download_dir("/Users/you/Downloads/MaoshanShare".into());
     ui.set_router_endpoint("".into());
@@ -94,8 +79,7 @@ fn main() {
             id: "dev-relaxed".into(),
             name: "Relaxed Darwin".into(),
             initial: "R".into(),
-            subtitle: "macOS 15.8.5 Sequoia · x86_64 · 192.168.1.104 · f5dcf9c42b…"
-                .into(),
+            subtitle: "macOS 15.8.5 Sequoia · x86_64 · 192.168.1.104 · f5dcf9c42b…".into(),
             model: "macOS 15.8.5 Sequoia · x86_64".into(),
             ip: "192.168.1.104".into(),
             fingerprint: "f5dcf9c42b00000000000000000000000000000000000000000000000000".into(),

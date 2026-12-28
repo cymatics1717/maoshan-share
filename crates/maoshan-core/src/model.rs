@@ -142,6 +142,18 @@ pub struct TransferMeta {
     pub ephemeral_pubkey: String,
     /// Base64 Ed25519 signature over canonical JSON of this meta sans signature.
     pub signature: String,
+    /// Folder streaming manifest (empty for non-folder transfers and for
+    /// legacy tar-based folder transfers from older peers).
+    #[serde(default)]
+    pub manifest: Vec<ManifestEntry>,
+}
+
+/// One file inside a streamed folder transfer (path relative to the
+/// folder root, '/' separators, size in bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEntry {
+    pub name: String,
+    pub size: u64,
 }
 
 impl TransferMeta {
