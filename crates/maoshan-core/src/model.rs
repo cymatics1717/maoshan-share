@@ -153,6 +153,34 @@ impl TransferMeta {
     }
 }
 
+/// A chat message published on `maoshan/v1/chat/private/<to_id>` (1:1)
+/// or `maoshan/v1/chat/group/<group_id>` (group broadcast).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub from_id: String,
+    pub from_name: String,
+    pub from_fingerprint: String,
+    pub from_identity_pubkey: String,
+    /// Private chats: target device id. Group chats: None.
+    pub to_id: Option<String>,
+    /// Group chats: group id (currently always "all"). Private: None.
+    pub group: Option<String>,
+    pub text: String,
+    /// Unix epoch milliseconds (sender clock; display only).
+    pub ts_ms: i64,
+    /// Base64 Ed25519 signature over canonical JSON sans signature.
+    pub signature: String,
+}
+
+impl ChatMessage {
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut clone = self.clone();
+        clone.signature = String::new();
+        serde_json::to_vec(&clone).unwrap_or_default()
+    }
+}
+
 /// Receiver -> sender handshake reply on `.../hello`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloReply {

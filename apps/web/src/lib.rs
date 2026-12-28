@@ -7,7 +7,7 @@ static APP_CONFIG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new()
 
 slint::include_modules!();
 
-use maoshan_core::model::{DeviceInfo, ShareInvite, ShareItem, ShareKind};
+use maoshan_core::model::{ChatMessage, DeviceInfo, ShareInvite, ShareItem, ShareKind};
 use maoshan_net::{Engine, EngineCommand, EngineConfig, EngineEvent};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -152,6 +152,65 @@ fn save_history(entries: &[HistoryEntry]) {
         dir.join("transfer-history.json"),
         serde_json::to_string_pretty(entries).unwrap_or_default(),
     );
+}
+
+fn load_chat_history() -> Vec<ChatMessage> {
+    let path = config_dir().join("chat-history.json");
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_chat_history(msgs: &[ChatMessage]) {
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let keep_from = msgs.len().saturating_sub(2000);
+    let _ = std::fs::write(
+        dir.join("chat-history.json"),
+        serde_json::to_string(&msgs[keep_from..]).unwrap_or_default(),
+    );
+}
+
+fn refresh_chat_peers(ui: &MainWindow, devices: &[DeviceInfo]) {
+    let mut peers: Vec<ChatPeer> = vec![ChatPeer {
+        id: "__group__".into(),
+        name: "全部设备".into(),
+    }];
+    for d in devices {
+        peers.push(ChatPeer {
+            id: d.id.clone().into(),
+            name: d.name.clone().into(),
+        });
+    }
+    ui.set_chat_peers(Rc::new(slint::VecModel::from(peers)).into());
+}
+
+fn refresh_chat_messages(ui: &MainWindow, msgs: &[ChatMessage], own_id: &str, target: &str) {
+    let rows: Vec<ChatItem> = msgs
+        .iter()
+        .filter(|m| {
+            if target == "__group__" {
+                m.group.is_some()
+            } else {
+                m.to_id.as_deref() == Some(target)
+            }
+        })
+        .map(|m| ChatItem {
+            text: m.text.clone().into(),
+            mine: m.from_id == own_id,
+            sender: m.from_name.clone().into(),
+            time: chrono::DateTime::from_timestamp_millis(m.ts_ms)
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default()
+                .into(),
+        })
+        .collect();
+    ui.set_chat_messages(Rc::new(slint::VecModel::from(rows)).into());
 }
 
 fn refresh_history_model(ui: &MainWindow, entries: &[HistoryEntry]) {
@@ -424,6 +483,14 @@ fn run_app() {
     let success_path: Arc<Mutex<PathBuf>> = Arc::new(Mutex::new(PathBuf::new()));
     let history_state: Arc<Mutex<Vec<HistoryEntry>>> = Arc::new(Mutex::new(load_history()));
     refresh_history_model(&ui, &history_state.lock().unwrap());
+    let chat_state: Arc<Mutex<Vec<ChatMessage>>> = Arc::new(Mutex::new(load_chat_history()));
+    refresh_chat_peers(&ui, &[]);
+    refresh_chat_messages(
+        &ui,
+        &chat_state.lock().unwrap(),
+        &settings.device_id,
+        "__group__",
+    );
     let local_device: Arc<Mutex<Option<DeviceInfo>>> = Arc::new(Mutex::new(None));
     let invite_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let settings_state: Arc<Mutex<Settings>> = Arc::new(Mutex::new(settings.clone()));
@@ -437,6 +504,8 @@ fn run_app() {
         let success_path_ev = success_path.clone();
         let history_ev = history_state.clone();
         let local_ev = local_device.clone();
+        let chat_ev = chat_state.clone();
+        let own_id_ev = settings.device_id.clone();
         let invite_ev = invite_text.clone();
         let settings_ev = settings_state.clone();
         let seen_ev = local_seen.clone();
@@ -449,6 +518,8 @@ fn run_app() {
                 let success_path_ev = success_path_ev.clone();
                 let history_ev = history_ev.clone();
                 let local_ev = local_ev.clone();
+                let chat_ev = chat_ev.clone();
+                let own_id_ev = own_id_ev.clone();
                 let invite_ev = invite_ev.clone();
                 let settings_ev = settings_ev.clone();
                 let seen_ev = seen_ev.clone();
@@ -521,6 +592,7 @@ fn run_app() {
                             *local_ev.lock().unwrap() = Some(d);
                         }
                         EngineEvent::Devices(list) => {
+                            refresh_chat_peers(&ui, &list);
                             // Show an IP this device can actually reach the
                             // peer on (same-subnet lane / router / global
                             // IPv6), not the first announced address, which
@@ -759,6 +831,15 @@ fn run_app() {
                             );
                             ui.set_show_success(true);
                         }
+                        EngineEvent::Chat(msg) => {
+                            let mut st = chat_ev.lock().unwrap();
+                            if !st.iter().any(|m| m.id == msg.id) {
+                                st.push(msg);
+                                save_chat_history(&st);
+                            }
+                            let target = ui.get_chat_target().to_string();
+                            refresh_chat_messages(&ui, &st, &own_id_ev, &target);
+                        }
                         EngineEvent::Failed { message, .. } => {
                             clip_log(&format!("transfer failed: {message}"));
                             ui.set_transfer_active(false);
@@ -990,6 +1071,36 @@ fn run_app() {
                 Ok(()) => ui_.set_status_text("邀请链接已复制".into()),
                 Err(e) => ui_.set_status_text(format!("复制失败：{e}").into()),
             }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let tx = std_cmd_tx.clone();
+        ui.on_chat_send(move || {
+            let Some(ui_) = weak.upgrade() else { return };
+            let text = ui_.get_chat_input().to_string();
+            if text.trim().is_empty() {
+                return;
+            }
+            let target = ui_.get_chat_target().to_string();
+            let (to, group) = if target == "__group__" {
+                (None, Some("all".to_string()))
+            } else {
+                (Some(target), None)
+            };
+            let _ = tx.send(EngineCommand::SendChat { to, group, text });
+            ui_.set_chat_input("".into());
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let chat_state_c = chat_state.clone();
+        let own_id_c = settings.device_id.clone();
+        ui.on_chat_select(move |id| {
+            let Some(ui_) = weak.upgrade() else { return };
+            ui_.set_chat_target(id.clone());
+            let id = id.to_string();
+            refresh_chat_messages(&ui_, &chat_state_c.lock().unwrap(), &own_id_c, &id);
         });
     }
     {

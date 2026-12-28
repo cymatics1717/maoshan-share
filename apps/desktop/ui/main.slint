@@ -32,6 +32,18 @@ export struct HistoryItem {
     meta: string,
 }
 
+export struct ChatPeer {
+    id: string,
+    name: string,
+}
+
+export struct ChatItem {
+    text: string,
+    mine: bool,
+    sender: string,
+    time: string,
+}
+
 component NavItem inherits Rectangle {
     in property <string> icon;
     in property <string> text;
@@ -422,6 +434,10 @@ export component MainWindow inherits Window {
     in property <[SelectedItem]> selected;
     in property <[HistoryItem]> history;
     in-out property <bool> history-expanded: false;
+    in property <[ChatPeer]> chat-peers;
+    in property <[ChatItem]> chat-messages;
+    in-out property <string> chat-target: "__group__";
+    in-out property <string> chat-input;
     in-out property <bool> set-basic-open: true;
     in-out property <bool> set-routing-open: true;
     in-out property <bool> set-device-open: false;
@@ -468,6 +484,8 @@ export component MainWindow inherits Window {
     callback copy-local-info();
     callback copy-peer(string);
     callback copy-history();
+    callback chat-send();
+    callback chat-select(string);
     callback pick-download-dir();
     callback save-settings();
 
@@ -510,6 +528,12 @@ export component MainWindow inherits Window {
                     text: "发送";
                     active: root.tab == 1;
                     clicked => { root.tab = 1; root.tab-changed(1); }
+                }
+                NavItem {
+                    icon: "💬";
+                    text: "聊天";
+                    active: root.tab == 3;
+                    clicked => { root.tab = 3; root.tab-changed(3); }
                 }
                 NavItem {
                     // U+2261 instead of U+2699 (gear): present in
@@ -1132,6 +1156,117 @@ export component MainWindow inherits Window {
             }
         }
 
+        // ---------- chat page ----------
+        if root.tab == 3: VerticalLayout {
+            vertical-stretch: 1;
+            padding-top: root.width < 600px ? 56px : 20px;
+            padding-left: root.width < 600px ? 16px : 22px;
+            padding-right: root.width < 600px ? 16px : 22px;
+            padding-bottom: 12px;
+            spacing: 10px;
+            Flickable {
+                height: 36px;
+                mouse-drag-pan-enabled: true;
+                HorizontalLayout {
+                    spacing: 8px;
+                    for p in root.chat-peers: Rectangle {
+                        border-radius: 18px;
+                        background: root.chat-target == p.id ? #0071e3 : root.c-card;
+                        border-width: root.chat-target == p.id ? 0px : 1px;
+                        border-color: root.c-separator;
+                        width: peer-label.preferred-width + 28px;
+                        height: 36px;
+                        peer-label := SelectableText {
+                            x: 14px;
+                            y: 0px;
+                            width: parent.width - 28px;
+                            height: parent.height;
+                            text: p.name;
+                            font-size: 13px;
+                            font-weight: root.chat-target == p.id ? 600 : 400;
+                            color: root.chat-target == p.id ? #ffffff : root.c-label;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.chat-select(p.id); }
+                        }
+                    }
+                }
+            }
+            Flickable {
+                vertical-stretch: 1;
+                mouse-drag-pan-enabled: true;
+                content-y: -max(0px, self.content-height - self.height);
+                VerticalLayout {
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    spacing: 10px;
+                    if root.chat-messages.length == 0: SelectableText {
+                        text: "暂无消息，在下方输入框开始聊天";
+                        font-size: 13px;
+                        color: root.c-tertiary;
+                        horizontal-alignment: center;
+                    }
+                    for m in root.chat-messages: HorizontalLayout {
+                        alignment: m.mine ? LayoutAlignment.end : LayoutAlignment.start;
+                        VerticalLayout {
+                            spacing: 3px;
+                            if !m.mine: SelectableText {
+                                text: m.sender;
+                                font-size: 11px;
+                                color: root.c-tertiary;
+                            }
+                            Rectangle {
+                                border-radius: 12px;
+                                background: m.mine ? #0071e3 : root.c-card;
+                                border-width: m.mine ? 0px : 1px;
+                                border-color: root.c-separator;
+                                width: min(bubble-label.preferred-width + 24px, root.width * 0.72);
+                                height: bubble-label.preferred-height + 20px;
+                                bubble-label := SelectableText {
+                                    x: 12px;
+                                    y: 10px;
+                                    width: parent.width - 24px;
+                                    text: m.text;
+                                    font-size: 14px;
+                                    color: m.mine ? #ffffff : root.c-label;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            SelectableText {
+                                text: m.time;
+                                font-size: 10px;
+                                color: root.c-tertiary;
+                                horizontal-alignment: m.mine ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                LineEdit {
+                    text <=> root.chat-input;
+                    placeholder-text: "输入消息…";
+                    height: 40px;
+                    horizontal-stretch: 1;
+                    accepted => { root.chat-send(); }
+                }
+                MacButton {
+                    text: "发送";
+                    primary: true;
+                    width: 72px;
+                    btn-height: 40px;
+                    label-size: 15px;
+                    enabled: root.chat-input != "";
+                    clicked => { root.chat-send(); }
+                }
+            }
+        }
+
         // ---------- settings page ----------
         // Grouped-list look (like a profile/settings page): gray page
         // background, flat white cards separated by gray bands.
@@ -1392,6 +1527,7 @@ export component MainWindow inherits Window {
                 padding-bottom: 4px;
                 BottomTab { icon: "↓"; text: "接收"; active: root.tab == 0; dark: root.dark; horizontal-stretch: 1; clicked => { root.tab = 0; root.tab-changed(0); } }
                 BottomTab { icon: "↑"; text: "发送"; active: root.tab == 1; dark: root.dark; horizontal-stretch: 1; clicked => { root.tab = 1; root.tab-changed(1); } }
+                BottomTab { icon: "💬"; text: "聊天"; active: root.tab == 3; dark: root.dark; horizontal-stretch: 1; clicked => { root.tab = 3; root.tab-changed(3); } }
                 BottomTab { icon: "≡"; text: "设置"; active: root.tab == 2; dark: root.dark; horizontal-stretch: 1; clicked => { root.tab = 2; root.tab-changed(2); } }
             }
         }

@@ -16,8 +16,8 @@ use maoshan_core::crypto::{
     decrypt_chunk, encrypt_chunk, sha256_hex, EphemeralKey, Identity, CHUNK_SIZE,
 };
 use maoshan_core::model::{
-    AckNotice, DeviceInfo, DoneNotice, HelloReply, NackNotice, ProgressNotice, ShareItem,
-    ShareKind, SignedDeviceInfo, TransferMeta,
+    AckNotice, ChatMessage, DeviceInfo, DoneNotice, HelloReply, NackNotice, ProgressNotice,
+    ShareItem, ShareKind, SignedDeviceInfo, TransferMeta,
 };
 use maoshan_core::protocol::{keys, stage, unpack_folder_tar};
 use sha2::{Digest, Sha256};
@@ -89,6 +89,13 @@ pub enum EngineCommand {
         tid: String,
         accept: bool,
     },
+    /// Chat message: exactly one of `to` (private target device id) /
+    /// `group` (group id) is set.
+    SendChat {
+        to: Option<String>,
+        group: Option<String>,
+        text: String,
+    },
     Shutdown,
 }
 
@@ -131,6 +138,9 @@ pub enum EngineEvent {
         tid: Option<String>,
         message: String,
     },
+    /// A chat message: either locally sent (echoed after publishing)
+    /// or received from a peer (signature-verified).
+    Chat(ChatMessage),
 }
 
 // ---------------------------------------------------------------- helpers
@@ -878,6 +888,7 @@ impl Engine {
                 engine.clone().run_info_queryable(session.clone()),
             ));
             handles.push(tokio::spawn(engine.clone().run_meta_loop(session.clone())));
+            handles.push(tokio::spawn(engine.clone().run_chat_loop(session.clone())));
             // Periodic wildcard sweep so peers that start later (or whose
             // liveliness Put we missed) still show up within a few seconds.
             {
@@ -927,6 +938,11 @@ impl Engine {
                         let s = session.clone();
                         let e = engine.clone();
                         tokio::spawn(async move { e.send_items(s, device_id, items).await });
+                    }
+                    EngineCommand::SendChat { to, group, text } => {
+                        let s = session.clone();
+                        let e = engine.clone();
+                        tokio::spawn(async move { e.send_chat(s, to, group, text).await });
                     }
                 }
             }
@@ -1124,6 +1140,98 @@ impl Engine {
             let session2 = session.clone();
             let engine = self.clone();
             tokio::spawn(async move { engine.receive_transfer(session2, meta).await });
+        }
+    }
+
+    /// Sign and publish a chat message. Also emits the local Chat
+    /// event so the sender's UI appends it through the same path as
+    /// received messages (the wire echo is filtered in run_chat_loop).
+    async fn send_chat(
+        self: Arc<Self>,
+        session: zenoh::Session,
+        to: Option<String>,
+        group: Option<String>,
+        text: String,
+    ) {
+        let key = match (&to, &group) {
+            (_, Some(g)) => keys::chat_group(g),
+            (Some(t), _) => keys::chat_private(t),
+            (None, None) => return,
+        };
+        let mut msg = ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            from_id: self.config.device_id.clone(),
+            from_name: self.config.device_name.clone(),
+            from_fingerprint: self.identity.fingerprint(),
+            from_identity_pubkey: self.identity.public_key_b64(),
+            to_id: to,
+            group,
+            text,
+            ts_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+            signature: String::new(),
+        };
+        msg.signature = self.identity.sign(&msg.canonical_bytes());
+        let payload = serde_json::to_vec(&msg).unwrap_or_default();
+        if session.put(&key, payload).await.is_ok() {
+            self.emit(EngineEvent::Chat(msg));
+        }
+    }
+
+    /// Watch incoming chat messages (this device's private key plus
+    /// group keys). Messages addressed to other devices' private keys
+    /// are delivered by the mesh to every subscriber and filtered here.
+    async fn run_chat_loop(self: Arc<Self>, session: zenoh::Session) {
+        let sub = match session.declare_subscriber(keys::chat_glob()).await {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        while let Ok(sample) = sub.recv_async().await {
+            let key = sample.key_expr().to_string();
+            let payload = sample.payload().to_bytes();
+            let Ok(msg) = serde_json::from_slice::<ChatMessage>(&payload) else {
+                continue;
+            };
+            if msg.from_id == self.config.device_id {
+                continue;
+            }
+            match &msg.to_id {
+                Some(to) => {
+                    if to != &self.config.device_id {
+                        continue;
+                    }
+                    if key.rsplit('/').next() != Some(to.as_str()) {
+                        continue;
+                    }
+                }
+                None => {
+                    if msg.group.is_none() {
+                        continue;
+                    }
+                }
+            }
+            let fp_ok = maoshan_core::crypto::fingerprint_of(
+                &base64_decode(&msg.from_identity_pubkey).unwrap_or_default(),
+            ) == msg.from_fingerprint;
+            let sig_ok = maoshan_core::crypto::verify(
+                &msg.from_identity_pubkey,
+                &msg.canonical_bytes(),
+                &msg.signature,
+            );
+            if !fp_ok || !sig_ok {
+                continue;
+            }
+            {
+                let map = self.devices.lock().await;
+                if let Some(known) = map.get(&msg.from_id) {
+                    if known.fingerprint != msg.from_fingerprint {
+                        continue;
+                    }
+                }
+            }
+            self.emit(EngineEvent::Chat(msg));
         }
     }
 

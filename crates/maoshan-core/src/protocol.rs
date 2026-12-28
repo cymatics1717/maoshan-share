@@ -48,6 +48,15 @@ pub mod keys {
     pub fn nack(tid: &str) -> String {
         format!("maoshan/v1/transfer/{tid}/nack")
     }
+    pub fn chat_glob() -> &'static str {
+        "maoshan/v1/chat/**"
+    }
+    pub fn chat_private(device_id: &str) -> String {
+        format!("maoshan/v1/chat/private/{device_id}")
+    }
+    pub fn chat_group(group_id: &str) -> String {
+        format!("maoshan/v1/chat/group/{group_id}")
+    }
     pub fn parse_chunk_seq(key: &str) -> Option<u32> {
         key.rsplit('/').next().and_then(|s| s.parse().ok())
     }
