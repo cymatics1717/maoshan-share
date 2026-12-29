@@ -107,6 +107,9 @@ Linux 版需要系统自带 Wayland/X11、字体配置等常见桌面库（Ubunt
   `SLINT_BACKEND=software ./target/release/maoshan-desktop`；桌面合成器也请切到
   XRender（`ukui-kwinrc` 里 `Backend=XRender`，或运行景嘉微自带脚本
   `/opt/mwv207/usr/sbin/set-kwin-composite.sh XRender`）。
+- **和旧版本能互传吗？**：可以，文件、文件夹、文字与剪贴板都可互通
+  （旧版文件夹以 tar 方式发送，新版可正常接收；新版的流式文件夹发送需要两端都更新）。
+  展开设备信息可以看到对方的应用版本，显示「未知（旧版本）」的是未上报版本的更早构建。
 - **文件传到哪里了**：默认在系统的「下载/MaoshanShare」文件夹，接收成功时会自动
   在文件管理器中定位；可在设置里改下载目录。
 

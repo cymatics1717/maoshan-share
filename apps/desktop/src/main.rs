@@ -605,6 +605,9 @@ fn main() {
                         EngineEvent::LocalDevice(d) => {
                             ui.set_device_model(d.model.clone().into());
                             ui.set_fingerprint(d.fingerprint.clone().into());
+                            if !d.version.is_empty() {
+                                ui.set_app_version(d.version.clone().into());
+                            }
                             ui.set_local_endpoints(d.endpoints.join(", ").into());
                             // Network-info card lines (collapsed by default).
                             let mut lines: Vec<String> = Vec::new();
@@ -636,6 +639,17 @@ fn main() {
                                 lines.push("无可用网卡地址".into());
                             }
                             lines.insert(0, format!("系统：{}", d.model));
+                            lines.insert(
+                                1,
+                                format!(
+                                    "应用版本：{}",
+                                    if d.version.is_empty() {
+                                        "未知（旧版本）".to_string()
+                                    } else {
+                                        format!("v{}", d.version)
+                                    }
+                                ),
+                            );
                             lines.push(format!(
                                 "模式：{}",
                                 if d.via_router {
@@ -724,6 +738,7 @@ fn main() {
                                         model: d.model.clone().into(),
                                         ip: ip.into(),
                                         fingerprint: d.fingerprint.clone().into(),
+                                        version: d.version.clone().into(),
                                         reachable_ips: Rc::new(slint::VecModel::from(
                                             reachable_ips,
                                         ))

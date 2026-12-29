@@ -1116,11 +1116,9 @@ impl Engine {
             let fp_ok = maoshan_core::crypto::fingerprint_of(
                 &base64_decode(&meta.from_identity_pubkey).unwrap_or_default(),
             ) == meta.from_fingerprint;
-            let sig_ok = maoshan_core::crypto::verify(
-                &meta.from_identity_pubkey,
-                &meta.canonical_bytes(),
-                &meta.signature,
-            );
+            let sig_ok = meta.canonical_candidates().iter().any(|bytes| {
+                maoshan_core::crypto::verify(&meta.from_identity_pubkey, bytes, &meta.signature)
+            });
             if !fp_ok || !sig_ok {
                 self.emit(EngineEvent::Failed {
                     tid: Some(meta.tid.clone()),

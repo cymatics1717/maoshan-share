@@ -70,6 +70,7 @@ fn main() {
             slint::SharedString::from(
                 "2409:8a00:1a5c:4c80::1008  →  tcp/[2409:8a00:1a5c:4c80::1008]:17447",
             ),
+            slint::SharedString::from("应用版本：v0.1.0"),
             slint::SharedString::from("模式：局域网自动发现"),
         ]))
         .into(),
@@ -83,6 +84,7 @@ fn main() {
             model: "macOS 15.8.5 Sequoia · x86_64".into(),
             ip: "192.168.1.104".into(),
             fingerprint: "f5dcf9c42b00000000000000000000000000000000000000000000000000".into(),
+            version: "0.1.0".into(),
             reachable_ips: Rc::new(slint::VecModel::from(vec![
                 slint::SharedString::from("192.168.1.104"),
                 slint::SharedString::from("2409:8a00:1a5c:4c80::1002"),

@@ -105,6 +105,7 @@ pub struct DeviceInfo {
     /// True when reached through a zenohd router (cross-LAN / WAN).
     pub via_router: bool,
     pub capabilities: Vec<String>,
+    #[serde(default)]
     pub version: String,
 }
 
@@ -144,7 +145,9 @@ pub struct TransferMeta {
     pub signature: String,
     /// Folder streaming manifest (empty for non-folder transfers and for
     /// legacy tar-based folder transfers from older peers).
-    #[serde(default)]
+    /// Omitted from the signed canonical JSON when empty, so peers built
+    /// before this field existed (which never saw the key) still verify.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifest: Vec<ManifestEntry>,
 }
 
@@ -162,6 +165,26 @@ impl TransferMeta {
         let mut clone = self.clone();
         clone.signature = String::new();
         serde_json::to_vec(&clone).unwrap_or_default()
+    }
+
+    /// Every canonical form a peer may have signed, newest first.
+    /// Peers built while `manifest` was always serialized signed the
+    /// form with `"manifest":[]` included even for non-folder transfers;
+    /// older peers signed the form without the key, which is also what
+    /// `canonical_bytes` produces now when the manifest is empty.
+    /// (Folder transfers with a non-empty manifest have only one form;
+    /// pre-manifest peers cannot verify those, nor handle them.)
+    pub fn canonical_candidates(&self) -> Vec<Vec<u8>> {
+        let primary = self.canonical_bytes();
+        if !self.manifest.is_empty() {
+            return vec![primary];
+        }
+        let mut with_empty_manifest = primary.clone();
+        if with_empty_manifest.last() == Some(&b'}') {
+            with_empty_manifest.pop();
+            with_empty_manifest.extend_from_slice(b",\"manifest\":[]}");
+        }
+        vec![primary, with_empty_manifest]
     }
 }
 
@@ -339,5 +362,87 @@ mod tests {
         let url = inv.to_url();
         assert!(url.starts_with("maoshan://v1?"));
         assert_eq!(ShareInvite::parse(&url), Some(inv));
+    }
+
+    fn sample_meta(manifest: Vec<ManifestEntry>) -> (TransferMeta, crate::crypto::Identity) {
+        let id = crate::crypto::Identity::from_seed([7u8; 32]);
+        let meta = TransferMeta {
+            tid: "t1".into(),
+            from_id: "dev-1".into(),
+            from_name: "Sender".into(),
+            from_fingerprint: id.fingerprint(),
+            from_identity_pubkey: id.public_key_b64(),
+            kind: ShareKind::File,
+            display_name: "a.txt".into(),
+            total_bytes: 3,
+            chunk_count: 1,
+            sha256: "00".repeat(32),
+            ephemeral_pubkey: "eph".into(),
+            signature: String::new(),
+            manifest,
+        };
+        (meta, id)
+    }
+
+    fn any_candidate_verifies(meta: &TransferMeta) -> bool {
+        meta.canonical_candidates()
+            .iter()
+            .any(|b| crate::crypto::verify(&meta.from_identity_pubkey, b, &meta.signature))
+    }
+
+    #[test]
+    fn empty_manifest_omits_key_from_canonical() {
+        let (mut meta, id) = sample_meta(Vec::new());
+        let primary = meta.canonical_bytes();
+        assert!(!String::from_utf8_lossy(&primary).contains("\"manifest\""));
+        meta.signature = id.sign(&primary);
+        assert!(any_candidate_verifies(&meta));
+    }
+
+    #[test]
+    fn intermediate_empty_manifest_signature_still_verifies() {
+        // Signature over the form that includes "manifest":[] (peers built
+        // between the field's introduction and its skip-if-empty fix).
+        let (mut meta, id) = sample_meta(Vec::new());
+        let with_empty = meta.canonical_candidates().pop().unwrap();
+        assert!(String::from_utf8_lossy(&with_empty).contains("\"manifest\":[]"));
+        meta.signature = id.sign(&with_empty);
+        assert!(any_candidate_verifies(&meta));
+    }
+
+    #[test]
+    fn device_info_without_version_field_deserializes() {
+        let dev = DeviceInfo {
+            id: "d".into(),
+            name: "N".into(),
+            model: "macOS".into(),
+            fingerprint: "fp".into(),
+            identity_pubkey: "pk".into(),
+            ips: Vec::new(),
+            endpoints: Vec::new(),
+            via_router: false,
+            capabilities: Vec::new(),
+            version: "0.1.0".into(),
+        };
+        let canonical = SignedDeviceInfo::canonical_bytes(&dev);
+        let mut value: serde_json::Value = serde_json::from_slice(&canonical).unwrap();
+        value.as_object_mut().unwrap().remove("version");
+        let back: DeviceInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(back.version, "");
+        assert_eq!(back.id, "d");
+    }
+
+    #[test]
+    fn folder_manifest_is_signed_and_tamperproof() {
+        let (mut meta, id) = sample_meta(vec![ManifestEntry {
+            name: "sub/b.txt".into(),
+            size: 5,
+        }]);
+        meta.kind = ShareKind::Folder;
+        meta.signature = id.sign(&meta.canonical_bytes());
+        assert_eq!(meta.canonical_candidates().len(), 1);
+        assert!(any_candidate_verifies(&meta));
+        meta.manifest[0].size = 6;
+        assert!(!any_candidate_verifies(&meta));
     }
 }

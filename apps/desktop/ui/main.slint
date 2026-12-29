@@ -14,6 +14,8 @@ export struct DeviceItem {
     ip: string,
     // Full fingerprint (shown in the expanded card).
     fingerprint: string,
+    // App version ("" for peers too old to report one).
+    version: string,
     // Expanded-card sections, mirroring the settings page cards.
     reachable-ips: [string],
     endpoints: [string],
@@ -1099,6 +1101,13 @@ export component MainWindow inherits Window {
                                         color: root.c-secondary;
                                         wrap: word-wrap;
                                     }
+                                }
+                                SelectableText { text: "应用版本"; font-size: 13px; font-weight: 700; color: root.c-label2; }
+                                SelectableText {
+                                    text: d.version == "" ? "未知（旧版本）" : "v" + d.version;
+                                    font-size: 12px;
+                                    color: root.c-secondary;
+                                    wrap: word-wrap;
                                 }
                                 SelectableText { text: "设备指纹（SHA-256，首次配对后固定）"; font-size: 13px; font-weight: 700; color: root.c-label2; }
                                 SelectableText {
