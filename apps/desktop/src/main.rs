@@ -289,6 +289,79 @@ fn save_settings(s: &Settings) {
     );
 }
 
+fn fmt_eta(secs: f64) -> String {
+    let s = secs.round().max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Smoothed transfer-speed tracker for the progress detail text
+/// ("42% · 1.2 GB / 3.0 GB · 85.0 MB/s · 剩余 0:25"). Samples are taken
+/// at most every 0.5s and exponentially smoothed so per-chunk progress
+/// events don't make the readout jitter.
+struct SpeedTrack {
+    tid: String,
+    anchor_t: std::time::Instant,
+    anchor_bytes: u64,
+    ema_bps: Option<f64>,
+}
+
+impl SpeedTrack {
+    fn new() -> Self {
+        SpeedTrack {
+            tid: String::new(),
+            anchor_t: std::time::Instant::now(),
+            anchor_bytes: 0,
+            ema_bps: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tid.clear();
+        self.anchor_t = std::time::Instant::now();
+        self.anchor_bytes = 0;
+        self.ema_bps = None;
+    }
+
+    fn update(&mut self, tid: &str, done: u64, total: u64) -> String {
+        let now = std::time::Instant::now();
+        if self.tid != tid {
+            self.tid = tid.to_string();
+            self.anchor_t = now;
+            self.anchor_bytes = done;
+            self.ema_bps = None;
+        }
+        let dt = now.duration_since(self.anchor_t).as_secs_f64();
+        if dt >= 0.5 {
+            let inst = done.saturating_sub(self.anchor_bytes) as f64 / dt;
+            self.ema_bps = Some(match self.ema_bps {
+                None => inst,
+                Some(e) => e * 0.6 + inst * 0.4,
+            });
+            self.anchor_t = now;
+            self.anchor_bytes = done;
+        }
+        let pct = if total > 0 {
+            done as f64 * 100.0 / total as f64
+        } else {
+            0.0
+        };
+        let mut s = format!("{pct:.0}% · {} / {}", fmt_bytes(done), fmt_bytes(total));
+        if let Some(bps) = self.ema_bps {
+            if bps > 0.0 {
+                s.push_str(&format!(" · {}/s", fmt_bytes(bps as u64)));
+                if total > done {
+                    s.push_str(&format!(" · 剩余 {}", fmt_eta((total - done) as f64 / bps)));
+                }
+            }
+        }
+        s
+    }
+}
+
 fn fmt_bytes(n: u64) -> String {
     if n < 1024 {
         format!("{n} B")
@@ -581,6 +654,7 @@ fn main() {
         let invite_ev = invite_text.clone();
         let settings_ev = settings_state.clone();
         let seen_ev = local_seen.clone();
+        let speed_ev = Arc::new(Mutex::new(SpeedTrack::new()));
         let mut ev_rx = tokio_ev_rx;
         std::thread::spawn(move || {
             while let Some(ev) = ev_rx.blocking_recv() {
@@ -596,6 +670,7 @@ fn main() {
                 let invite_ev = invite_ev.clone();
                 let settings_ev = settings_ev.clone();
                 let seen_ev = seen_ev.clone();
+                let speed_ev = speed_ev.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = weak.upgrade() else {
                         return;
@@ -769,18 +844,25 @@ fn main() {
                             ui.set_show_incoming(true);
                         }
                         EngineEvent::Progress {
+                            tid,
                             label,
                             done_chunks,
                             total_chunks,
-                            ..
+                            done_bytes,
+                            total_bytes,
                         } => {
                             ui.set_transfer_active(true);
                             ui.set_transfer_label(label.into());
-                            ui.set_progress(if total_chunks > 0 {
+                            ui.set_progress(if total_bytes > 0 {
+                                done_bytes as f32 / total_bytes as f32
+                            } else if total_chunks > 0 {
                                 done_chunks as f32 / total_chunks as f32
                             } else {
                                 0.0
                             });
+                            let detail =
+                                speed_ev.lock().unwrap().update(&tid, done_bytes, total_bytes);
+                            ui.set_transfer_detail(detail.into());
                         }
                         EngineEvent::Completed {
                             kind,
@@ -792,6 +874,8 @@ fn main() {
                         } => {
                             ui.set_transfer_active(false);
                             ui.set_progress(1.0);
+                            speed_ev.lock().unwrap().reset();
+                            ui.set_transfer_detail("".into());
                             let mut status = format!(
                                 "收到来自 {from_name} 的{}：{}",
                                 kind.label(),
@@ -904,6 +988,8 @@ fn main() {
                             ..
                         } => {
                             ui.set_transfer_active(false);
+                            speed_ev.lock().unwrap().reset();
+                            ui.set_transfer_detail("".into());
                             ui.set_status_text(
                                 format!("已发送{}「{display_name}」给 {to_name}", kind.label())
                                     .into(),
@@ -949,6 +1035,8 @@ fn main() {
                             clip_log(&format!("transfer failed: {message}"));
                             ui.set_transfer_active(false);
                             ui.set_progress(0.0);
+                            speed_ev.lock().unwrap().reset();
+                            ui.set_transfer_detail("".into());
                             ui.set_status_text(format!("失败：{message}").into());
                         }
                     }
@@ -1176,6 +1264,7 @@ fn main() {
             ui_.set_transfer_active(false);
             ui_.set_progress(0.0);
             ui_.set_transfer_label("".into());
+            ui_.set_transfer_detail("".into());
         });
     }
     {
