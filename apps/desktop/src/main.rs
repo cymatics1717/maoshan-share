@@ -307,6 +307,7 @@ struct SpeedTrack {
     anchor_t: std::time::Instant,
     anchor_bytes: u64,
     ema_bps: Option<f64>,
+    last_emit: Option<std::time::Instant>,
 }
 
 impl SpeedTrack {
@@ -316,6 +317,7 @@ impl SpeedTrack {
             anchor_t: std::time::Instant::now(),
             anchor_bytes: 0,
             ema_bps: None,
+            last_emit: None,
         }
     }
 
@@ -324,15 +326,21 @@ impl SpeedTrack {
         self.anchor_t = std::time::Instant::now();
         self.anchor_bytes = 0;
         self.ema_bps = None;
+        self.last_emit = None;
     }
 
-    fn update(&mut self, tid: &str, done: u64, total: u64) -> String {
+    /// Returns the detail text to display, or None when this tick is
+    /// throttled. Progress events arrive per chunk (hundreds/sec);
+    /// rewriting the text and relayouting on every one made the UI
+    /// flicker. Emit at most every 100ms (always emit the final tick).
+    fn update(&mut self, tid: &str, done: u64, total: u64) -> Option<String> {
         let now = std::time::Instant::now();
         if self.tid != tid {
             self.tid = tid.to_string();
             self.anchor_t = now;
             self.anchor_bytes = done;
             self.ema_bps = None;
+            self.last_emit = None;
         }
         let dt = now.duration_since(self.anchor_t).as_secs_f64();
         if dt >= 0.5 {
@@ -344,6 +352,14 @@ impl SpeedTrack {
             self.anchor_t = now;
             self.anchor_bytes = done;
         }
+        let due = done >= total
+            || self
+                .last_emit
+                .map_or(true, |t| t.elapsed() >= std::time::Duration::from_millis(100));
+        if !due {
+            return None;
+        }
+        self.last_emit = Some(now);
         let pct = if total > 0 {
             done as f64 * 100.0 / total as f64
         } else {
@@ -358,7 +374,7 @@ impl SpeedTrack {
                 }
             }
         }
-        s
+        Some(s)
     }
 }
 
@@ -860,9 +876,11 @@ fn main() {
                             } else {
                                 0.0
                             });
-                            let detail =
-                                speed_ev.lock().unwrap().update(&tid, done_bytes, total_bytes);
-                            ui.set_transfer_detail(detail.into());
+                            if let Some(detail) =
+                                speed_ev.lock().unwrap().update(&tid, done_bytes, total_bytes)
+                            {
+                                ui.set_transfer_detail(detail.into());
+                            }
                         }
                         EngineEvent::Completed {
                             kind,

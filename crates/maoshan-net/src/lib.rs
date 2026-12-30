@@ -468,6 +468,57 @@ pub fn reachable_ips(local_ips: &[std::net::IpAddr], peer: &DeviceInfo) -> Vec<s
 
 
 
+/// Zenoh config for one auxiliary data-plane lane session bound to a
+/// specific local NIC (`#bind`) toward one specific peer NIC endpoint.
+fn aux_session_config(local_ip: std::net::IpAddr, remote_endpoint: &str) -> zenoh::Config {
+    let mut cfg = zenoh::Config::default();
+    let mut insert = |k: &str, v: &str| {
+        if let Err(e) = cfg.insert_json5(k, v) {
+            eprintln!("[maoshan] aux zenoh config {k}={v} failed: {e}");
+        }
+    };
+    insert("mode", "\"peer\"");
+    insert("scouting/multicast/enabled", "false");
+    insert("scouting/gossip/enabled", "false");
+    let bind_host = match local_ip {
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+    };
+    insert(
+        "listen/endpoints",
+        &serde_json::to_string(&[nic::endpoint_for(&local_ip, 0)]).unwrap_or_else(|_| "[]".into()),
+    );
+    let connect_ep = format!("{remote_endpoint}#bind={bind_host}:0");
+    insert(
+        "connect/endpoints",
+        &serde_json::to_string(&[connect_ep]).unwrap_or_else(|_| "[]".into()),
+    );
+    insert("connect/exit_on_failure", "false");
+    insert("connect/timeout_ms", "5000");
+    cfg
+}
+
+/// Wait up to `timeout` for a publisher to report a matching subscriber.
+/// Used for auxiliary (multipath) sessions: chunks put before the fresh
+/// session has learned the receiver's subscription are silently dropped,
+/// so a lane is only used once it is actually matched.
+async fn publisher_is_matched(p: &zenoh::pubsub::Publisher<'_>, timeout: Duration) -> bool {
+    let Ok(listener) = p.matching_listener().await else {
+        return false;
+    };
+    tokio::time::timeout(timeout, async {
+        loop {
+            match listener.recv_async().await {
+                Ok(st) if st.matching() => return true,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Source IP the OS routing table would use for the default route,
 /// found with a UDP "connect" (no traffic is sent). This names the
 /// outward-facing interface even when virtual adapters (Tailscale,
@@ -1362,6 +1413,7 @@ impl Engine {
                 total_bytes: meta.total_bytes,
             });
             let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+            let mut last_emit_at = tokio::time::Instant::now();
             let mut failed: Option<String> = None;
             'stream: while written < total {
                 tokio::select! {
@@ -1491,14 +1543,22 @@ impl Engine {
                                 }
                             }
                         }
-                        self.emit(EngineEvent::Progress {
-                            tid: tid.clone(),
-                            label: format!("接收 {}", meta.display_name),
-                            done_chunks: written + pending.len() as u32,
-                            total_chunks: total,
-                            done_bytes: (written_bytes + pending_bytes).min(meta.total_bytes),
-                            total_bytes: meta.total_bytes,
-                        });
+                        // UI progress at most every 100ms (plus the final
+                        // tick): per-chunk events flooded the UI channel
+                        // and cost scheduling time on the hot path.
+                        if last_emit_at.elapsed() >= Duration::from_millis(100)
+                            || written + pending.len() as u32 >= total
+                        {
+                            last_emit_at = tokio::time::Instant::now();
+                            self.emit(EngineEvent::Progress {
+                                tid: tid.clone(),
+                                label: format!("接收 {}", meta.display_name),
+                                done_chunks: written + pending.len() as u32,
+                                total_chunks: total,
+                                done_bytes: (written_bytes + pending_bytes).min(meta.total_bytes),
+                                total_bytes: meta.total_bytes,
+                            });
+                        }
                     }
                 }
             }
@@ -1591,6 +1651,7 @@ impl Engine {
             total_bytes: meta.total_bytes,
         });
         let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let mut last_emit_at = tokio::time::Instant::now();
         while written < total {
             tokio::select! {
                 biased;
@@ -1707,14 +1768,19 @@ impl Engine {
                     // Report unique chunks received (written + buffered),
                     // so the bar advances even when an early chunk is
                     // missing and later ones are buffered out of order.
-                    self.emit(EngineEvent::Progress {
-                        tid: tid.clone(),
-                        label: format!("接收 {}", meta.display_name),
-                        done_chunks: written + pending.len() as u32,
-                        total_chunks: total,
-                        done_bytes: (written_bytes + pending_bytes).min(meta.total_bytes),
-                        total_bytes: meta.total_bytes,
-                    });
+                    if last_emit_at.elapsed() >= Duration::from_millis(100)
+                        || written + pending.len() as u32 >= total
+                    {
+                        last_emit_at = tokio::time::Instant::now();
+                        self.emit(EngineEvent::Progress {
+                            tid: tid.clone(),
+                            label: format!("接收 {}", meta.display_name),
+                            done_chunks: written + pending.len() as u32,
+                            total_chunks: total,
+                            done_bytes: (written_bytes + pending_bytes).min(meta.total_bytes),
+                            total_bytes: meta.total_bytes,
+                        });
+                    }
                 }
             }
         }
@@ -2060,104 +2126,229 @@ impl Engine {
                 }
             };
 
-            // Single declared chunk publisher (Block congestion: `put`
-            // waits instead of silently dropping when Zenoh queues fill —
-            // the default Drop turned bursts into lost chunks on slow
-            // links). One stream, like scp: the previous multipath
-            // round-robin over auxiliary NIC sessions made the receiver
-            // wait on its slowest lane for contiguous writes and capped
-            // throughput well below a single TCP stream.
-            let chunk_pub = session
-                .declare_publisher(keys::chunk_data(&tid))
-                .congestion_control(zenoh::qos::CongestionControl::Block)
-                .await
-                .ok();
-            let send_result: Result<(), String> = async {
-                let mut reader: Box<dyn Read + Send> = match &folder_files {
-                    Some(files) => Box::new(ConcatReader::new(files.clone())),
-                    None => Box::new(
-                        std::fs::File::open(staged_path.as_deref().unwrap_or(Path::new("")))
-                            .map_err(|e| e.to_string())?,
-                    ),
-                };
-                let mut buf = vec![0u8; CHUNK_SIZE];
-                let mut last_progress: i64 = -1;
-                let mut last_progress_at = tokio::time::Instant::now();
-                let mut sent_bytes: u64 = 0;
-                for seq in 0..total_chunks {
-                    // Window of 64 chunks (64MB at 1MB/chunk): with Block congestion the
-                    // transport itself paces us; the progress window now only
-                    // bounds run-ahead and detects a dead receiver. The old
-                    // 32-chunk window throttled fast links to ~progress RTT.
-                    while (seq as i64) - last_progress > 64 {
-                        let Some(ps) = &progress_sub else { break };
-                        match tokio::time::timeout(Duration::from_secs(5), ps.recv_async()).await {
-                            Ok(Ok(sample)) => {
-                                let p = sample.payload().to_bytes();
-                                if let Ok(n) = serde_json::from_slice::<ProgressNotice>(&p) {
-                                    if n.tid == tid {
-                                        last_progress = n.received as i64;
-                                        last_progress_at = tokio::time::Instant::now();
-                                    }
-                                }
-                            }
-                            _ => {
-                                // A single missed progress tick (lost sample,
-                                // missing early chunk freezing the receiver's
-                                // contiguous count) must NOT disable flow
-                                // control: flooding then drops most chunks
-                                // under Zenoh's default congestion handling.
-                                // Only give up after 60s without any progress.
-                                if last_progress_at.elapsed() > Duration::from_secs(60) {
-                                    Err::<(), String>(format!(
-                                        "等待接收端进度超时（已发送 {seq} 块），对方可能已离线或无响应"
-                                    ))?;
-                                }
-                                tokio::time::sleep(Duration::from_millis(200)).await;
-                            }
-                        }
-                    }
-                    let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-                    let ct = encrypt_chunk(&session_key, &tid, seq, &buf[..n])
-                        .map_err(|e| e.to_string())?;
-                    let mut msg = Vec::with_capacity(4 + ct.len());
-                    msg.extend_from_slice(&seq.to_be_bytes());
-                    msg.extend_from_slice(&ct);
-                    match &chunk_pub {
-                        Some(p) => p.put(msg).await.map_err(|e| e.to_string())?,
-                        None => session
-                            .put(keys::chunk_data(&tid), msg)
-                            .await
-                            .map_err(|e| e.to_string())?,
-                    }
-                    sent_bytes += n as u64;
-                    if let Some(ps) = &progress_sub {
-                        while let Ok(Ok(sample)) =
-                            tokio::time::timeout(Duration::ZERO, ps.recv_async()).await
-                        {
-                            let p = sample.payload().to_bytes();
-                            if let Ok(n) = serde_json::from_slice::<ProgressNotice>(&p) {
-                                if n.tid == tid {
-                                    last_progress = n.received as i64;
-                                    last_progress_at = tokio::time::Instant::now();
+            // Multipath send: one main-session lane plus up to three
+            // auxiliary sessions bound to additional same-subnet NIC
+            // pairs. Lane workers steal chunk indices from a shared
+            // counter (work-stealing, NOT round-robin): a fast lane
+            // completes more chunks, a slow lane fewer, so no single
+            // lane can stall the stream the way seq%lane striping did.
+            // The receiver already reassembles out-of-order chunks.
+            // CongestionControl::Block on every lane publisher: `put`
+            // waits instead of silently dropping when queues fill.
+            let mut lane_pubs: Vec<Arc<Option<zenoh::pubsub::Publisher<'static>>>> =
+                vec![Arc::new(
+                    session
+                        .declare_publisher(keys::chunk_data(&tid))
+                        .congestion_control(zenoh::qos::CongestionControl::Block)
+                        .await
+                        .ok(),
+                )];
+            let mut aux_sessions: Vec<zenoh::Session> = Vec::new();
+            if total_bytes >= 4 * 1024 * 1024 {
+                if let Some(target) = self.devices.lock().await.get(&device_id).cloned() {
+                    // Skip the first pair: the main session likely uses it.
+                    // All aux lanes share one 2s matching budget; a lane whose
+                    // subscription route is not established in time is skipped
+                    // (its chunks would be dropped unseen by the receiver).
+                    let match_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    let pairs = lane_pairs(&nic::local_addresses(), &target);
+                    eprintln!("[maoshan] lane pairs for {target_name}: {}", pairs.len());
+                    for (lip, rep) in pairs.into_iter().skip(1).take(3) {
+                        let opened = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            zenoh::open(aux_session_config(lip, &rep)),
+                        )
+                        .await;
+                        eprintln!("[maoshan] aux lane {lip} -> {rep}: open={}", opened.is_ok());
+                        if let Ok(Ok(s)) = opened {
+                            if let Ok(p) = s
+                                .declare_publisher(keys::chunk_data(&tid))
+                                .congestion_control(zenoh::qos::CongestionControl::Block)
+                                .await
+                            {
+                                let remain = match_deadline
+                                    .checked_duration_since(tokio::time::Instant::now())
+                                    .unwrap_or(Duration::ZERO);
+                                let matched = publisher_is_matched(&p, remain).await;
+                                eprintln!("[maoshan] aux lane {lip} -> {rep}: matched={matched}");
+                                if matched {
+                                    aux_sessions.push(s);
+                                    lane_pubs.push(Arc::new(Some(p)));
                                 }
                             }
                         }
-                    }
-                    if seq % 8 == 0 || seq + 1 == total_chunks {
-                        self.emit(EngineEvent::Progress {
-                            tid: tid.clone(),
-                            label: format!("发送 {}", display_name),
-                            done_chunks: seq + 1,
-                            total_chunks,
-                            done_bytes: sent_bytes,
-                            total_bytes,
-                        });
                     }
                 }
-                Ok(())
             }
-            .await;
+            eprintln!(
+                "[maoshan] multilane send: {} lane(s) for {} ({} bytes)",
+                lane_pubs.len(),
+                display_name,
+                total_bytes
+            );
+            // Shared send state: receiver contiguous progress (flow-control
+            // window + stall detection), work-stealing counter, abort flag.
+            // With no progress subscriber (declare failed) the window is
+            // disabled via the i64::MAX/2 sentinel.
+            let window_state = Arc::new(Mutex::new((
+                if progress_sub.is_some() {
+                    -1i64
+                } else {
+                    i64::MAX / 2
+                },
+                tokio::time::Instant::now(),
+            )));
+            let next_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let sent_chunks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let sent_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let send_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let folder_arc: Option<Arc<[FolderFile]>> =
+                folder_files.as_ref().map(|f| Arc::from(f.as_slice()));
+            // Progress task: drains receiver notices into window_state and
+            // emits throttled UI progress from the shared counters.
+            let progress_handle = progress_sub.map(|ps| {
+                let window_state = window_state.clone();
+                let sent_chunks = sent_chunks.clone();
+                let sent_bytes = sent_bytes.clone();
+                let engine = self.clone();
+                let tid2 = tid.clone();
+                let label = format!("发送 {}", display_name);
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(100));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            sample = ps.recv_async() => {
+                                match sample {
+                                    Ok(sample) => {
+                                        let p = sample.payload().to_bytes();
+                                        if let Ok(n) = serde_json::from_slice::<ProgressNotice>(&p) {
+                                            if n.tid == tid2 {
+                                                let mut st = window_state.lock().await;
+                                                st.0 = n.received as i64;
+                                                st.1 = tokio::time::Instant::now();
+                                            }
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            _ = tick.tick() => {
+                                let done = sent_chunks.load(Ordering::Relaxed);
+                                if done > 0 {
+                                    engine.emit(EngineEvent::Progress {
+                                        tid: tid2.clone(),
+                                        label: label.clone(),
+                                        done_chunks: done.min(total_chunks as u64) as u32,
+                                        total_chunks,
+                                        done_bytes: sent_bytes.load(Ordering::Relaxed),
+                                        total_bytes,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                })
+            });
+            // Lane workers: claim -> window-wait -> read_at -> encrypt -> put.
+            let mut lane_handles = Vec::new();
+            for lane_pub in lane_pubs.iter() {
+                let lane_pub = lane_pub.clone();
+                let window_state = window_state.clone();
+                let next_seq = next_seq.clone();
+                let sent_chunks = sent_chunks.clone();
+                let sent_bytes = sent_bytes.clone();
+                let send_abort = send_abort.clone();
+                let folder_arc = folder_arc.clone();
+                let session_key = session_key;
+                let tid = tid.clone();
+                let session = session.clone();
+                let staged_path = staged_path.clone();
+                lane_handles.push(tokio::spawn(async move {
+                    let mut buf = vec![0u8; CHUNK_SIZE];
+                    let mut msg: Vec<u8> = Vec::with_capacity(CHUNK_SIZE + 32);
+                    let mut lane_file: Option<std::fs::File> = match &folder_arc {
+                        None => Some(
+                            std::fs::File::open(staged_path.as_deref().unwrap_or(Path::new("")))
+                                .map_err(|e| e.to_string())?,
+                        ),
+                        Some(_) => None,
+                    };
+                    loop {
+                        if send_abort.load(Ordering::SeqCst) {
+                            return Err("发送已取消".to_string());
+                        }
+                        let seq = next_seq.fetch_add(1, Ordering::SeqCst);
+                        if seq >= total_chunks {
+                            break;
+                        }
+                        // Window of 64 chunks (64MB at 1MB/chunk) bounds
+                        // claimed-but-unconfirmed chunks. A lane holding a
+                        // beyond-window seq waits here; earlier claims are
+                        // already in flight on other lanes and will advance
+                        // the receiver's contiguous progress. No progress
+                        // for 60s means the receiver is gone.
+                        loop {
+                            let (prog, at) = *window_state.lock().await;
+                            if (seq as i64) - prog <= 64 {
+                                break;
+                            }
+                            if at.elapsed() > Duration::from_secs(60) {
+                                return Err(format!(
+                                    "等待接收端进度超时（已发送 {} 块），对方可能已离线或无响应",
+                                    sent_chunks.load(Ordering::Relaxed)
+                                ));
+                            }
+                            if send_abort.load(Ordering::SeqCst) {
+                                return Err("发送已取消".to_string());
+                            }
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        let offset = seq as u64 * CHUNK_SIZE as u64;
+                        let n = match (&folder_arc, &mut lane_file) {
+                            (Some(files), _) => read_range(Some(files), None, offset, &mut buf)?,
+                            (None, Some(f)) => read_at_full(f, offset, &mut buf)?,
+                            (None, None) => unreachable!(),
+                        };
+                        let ct = encrypt_chunk(&session_key, &tid, seq, &buf[..n])
+                            .map_err(|e| e.to_string())?;
+                        msg.clear();
+                        msg.extend_from_slice(&seq.to_be_bytes());
+                        msg.extend_from_slice(&ct);
+                        match &*lane_pub {
+                            Some(p) => p.put(&msg).await.map_err(|e| e.to_string())?,
+                            None => session
+                                .put(keys::chunk_data(&tid), &msg)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                        }
+                        sent_chunks.fetch_add(1, Ordering::Relaxed);
+                        sent_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }));
+            }
+            let mut send_result: Result<(), String> = Ok(());
+            for h in lane_handles {
+                match h.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        send_abort.store(true, Ordering::SeqCst);
+                        if send_result.is_ok() {
+                            send_result = Err(e);
+                        }
+                    }
+                    Err(e) => {
+                        send_abort.store(true, Ordering::SeqCst);
+                        if send_result.is_ok() {
+                            send_result = Err(format!("发送任务失败: {e}"));
+                        }
+                    }
+                }
+            }
+            if let Some(h) = progress_handle {
+                h.abort();
+            }
             if let Err(msg) = send_result {
                 self.emit(EngineEvent::Failed {
                     tid: Some(tid.clone()),
@@ -2244,7 +2435,7 @@ impl Engine {
                         // Retransmit missing chunks from the staged file.
                         let resend: Result<(), String> = async {
                             let mut buf = vec![0u8; CHUNK_SIZE];
-                            for seq in missing.clone() {
+                            for (idx, seq) in missing.clone().into_iter().enumerate() {
                                 let n = read_range(
                                     folder_files.as_deref(),
                                     staged_path.as_deref(),
@@ -2256,10 +2447,13 @@ impl Engine {
                                 let mut msg = Vec::with_capacity(4 + ct.len());
                                 msg.extend_from_slice(&seq.to_be_bytes());
                                 msg.extend_from_slice(&ct);
-                                match &chunk_pub {
-                                    Some(p) => p.put(msg).await.map_err(|e| e.to_string())?,
+                                // Spread retransmits across lanes (sequential
+                                // task, so this is just publisher rotation).
+                                let lane = &lane_pubs[idx % lane_pubs.len()];
+                                match &**lane {
+                                    Some(p) => p.put(&msg).await.map_err(|e| e.to_string())?,
                                     None => session
-                                        .put(keys::chunk_data(&tid), msg)
+                                        .put(keys::chunk_data(&tid), &msg)
                                         .await
                                         .map_err(|e| e.to_string())?,
                                 }
@@ -2275,6 +2469,9 @@ impl Engine {
                     }
                     _ => break,
                 }
+            }
+            for aux in &aux_sessions {
+                let _ = aux.close().await;
             }
             // Only an explicit Ack(true) counts as delivered. Reporting
             // success on timeout / exhausted NACK rounds made the sender
@@ -2334,41 +2531,19 @@ impl Engine {
     }
 }
 
-/// Concatenated reader over folder files (streamed folder sending).
-struct ConcatReader {
-    files: Vec<PathBuf>,
-    idx: usize,
-    cur: Option<std::fs::File>,
-}
-
-impl ConcatReader {
-    fn new(files: Vec<FolderFile>) -> Self {
-        ConcatReader {
-            files: files.into_iter().map(|f| f.path).collect(),
-            idx: 0,
-            cur: None,
+/// Fill `buf` from `f` at `offset` (looping over short reads) so chunk
+/// seq -> byte offset mapping stays exact for work-stealing lanes.
+fn read_at_full(f: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = f.read(&mut buf[filled..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
         }
+        filled += n;
     }
-}
-
-impl Read for ConcatReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            if self.idx >= self.files.len() {
-                return Ok(0);
-            }
-            if self.cur.is_none() {
-                self.cur = Some(std::fs::File::open(&self.files[self.idx])?);
-            }
-            let n = self.cur.as_mut().unwrap().read(buf)?;
-            if n == 0 {
-                self.idx += 1;
-                self.cur = None;
-                continue;
-            }
-            return Ok(n);
-        }
-    }
+    Ok(filled)
 }
 
 /// Read `buf.len()` bytes at global `offset` from either a staged single

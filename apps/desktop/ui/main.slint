@@ -785,9 +785,12 @@ export component MainWindow inherits Window {
             if root.transfer-active: HorizontalLayout {
                 alignment: center;
                 spacing: 10px;
-                SelectableText { text: root.transfer-label; width: 260px; overflow: elide; font-size: 13px; color: root.c-label2; }
-                TransferProgressBar { width: 220px; progress: root.progress; track: root.c-separator; }
-                SelectableText { text: root.transfer-detail; font-size: 13px; color: root.c-label2; }
+                SelectableText { text: root.transfer-label; width: 230px; overflow: elide; font-size: 13px; color: root.c-label2; }
+                TransferProgressBar { width: 200px; progress: root.progress; track: root.c-separator; }
+                // Fixed width: the detail text changes on every progress
+                // tick; a natural-width text made the centered row resize
+                // and shift constantly (visible flicker/jitter).
+                SelectableText { text: root.transfer-detail; width: 300px; overflow: elide; font-size: 13px; color: root.c-label2; }
             }
             HorizontalLayout {
                 alignment: center;
@@ -1530,13 +1533,14 @@ export component MainWindow inherits Window {
                     vertical-alignment: center;
                     overflow: elide;
                     horizontal-stretch: 1;
-                    max-width: 230px;
+                    max-width: 200px;
                 }
                 if root.transfer-active: HorizontalLayout {
                     spacing: 8px;
-                    SelectableText { text: root.transfer-label; width: 140px; overflow: elide; font-size: 12px; color: root.c-secondary; vertical-alignment: center; }
+                    SelectableText { text: root.transfer-label; width: 120px; overflow: elide; font-size: 12px; color: root.c-secondary; vertical-alignment: center; }
                     TransferProgressBar { width: 110px; progress: root.progress; track: root.c-separator; }
-                    SelectableText { text: root.transfer-detail; font-size: 12px; color: root.c-secondary; vertical-alignment: center; }
+                    // Fixed width for the same anti-jitter reason as above.
+                    SelectableText { text: root.transfer-detail; width: 290px; overflow: elide; font-size: 12px; color: root.c-secondary; vertical-alignment: center; }
                 }
             }
         }
