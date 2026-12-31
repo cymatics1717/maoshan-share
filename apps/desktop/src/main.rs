@@ -852,6 +852,7 @@ fn main() {
                             clip_log(&format!(
                                 "incoming shown tid={tid} from={from_name} kind={kind:?} file={display_name}"
                             ));
+                            ui.set_transfer_tid(tid.clone().into());
                             *pending_ev.lock().unwrap() = Some(tid);
                             ui.set_incoming_from(format!("{from_name}（{}）", kind.label()).into());
                             ui.set_incoming_desc(
@@ -866,9 +867,11 @@ fn main() {
                             total_chunks,
                             done_bytes,
                             total_bytes,
+                            ..
                         } => {
                             ui.set_transfer_active(true);
                             ui.set_transfer_label(label.into());
+                            ui.set_transfer_tid(tid.clone().into());
                             ui.set_progress(if total_bytes > 0 {
                                 done_bytes as f32 / total_bytes as f32
                             } else if total_chunks > 0 {
@@ -1235,6 +1238,9 @@ fn main() {
                 items.iter().map(|i| i.kind()).collect::<Vec<_>>()
             ));
             refresh_selected_model(&ui_, &[]);
+            ui_.set_transfer_active(true);
+            ui_.set_transfer_tid("".into());
+            ui_.set_transfer_detail("".into());
             let _ = tx.send(EngineCommand::Send {
                 device_id: device_id.to_string(),
                 items,
@@ -1258,6 +1264,20 @@ fn main() {
             if let Some(tid) = pending.lock().unwrap().take() {
                 let _ = tx.send(EngineCommand::Respond { tid, accept });
             }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let tx = std_cmd_tx.clone();
+        ui.on_cancel_transfer(move || {
+            let Some(ui_) = weak.upgrade() else { return };
+            let tid = ui_.get_transfer_tid().to_string();
+            let inbound = ui_.get_transfer_label().to_string().starts_with("接收");
+            clip_log(&format!("cancel_transfer tid={tid} inbound={inbound}"));
+            let _ = tx.send(EngineCommand::Cancel {
+                tid: if tid.is_empty() { None } else { Some(tid) },
+                inbound,
+            });
         });
     }
     {

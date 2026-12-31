@@ -91,6 +91,13 @@ pub enum EngineCommand {
         tid: String,
         accept: bool,
     },
+    /// Manually cancel the in-flight transfer. `tid` is the transfer id
+    /// when the UI knows it (from Progress/Incoming events); `inbound`
+    /// selects receiving (true) vs sending (false) cancellation.
+    Cancel {
+        tid: Option<String>,
+        inbound: bool,
+    },
     /// Chat message: exactly one of `to` (private target device id) /
     /// `group` (group id) is set.
     SendChat {
@@ -122,6 +129,10 @@ pub enum EngineEvent {
         /// Payload bytes confirmed so far (sent, or received+buffered).
         done_bytes: u64,
         total_bytes: u64,
+        /// Smoothed transfer rate in bytes/sec (0 = not yet measured).
+        speed_bps: u64,
+        /// Estimated seconds remaining at that rate (0 = unknown/done).
+        eta_secs: u64,
     },
     Completed {
         tid: String,
@@ -766,6 +777,51 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     candidate
 }
 
+/// Smoothed transfer-rate tracker shared by sender/receiver paths so
+/// every client (desktop/mobile/web) renders the same speed + ETA.
+/// Samples at most every 0.5s, exponentially smoothed.
+struct RateTracker {
+    anchor_t: tokio::time::Instant,
+    anchor_bytes: u64,
+    ema_bps: Option<f64>,
+}
+
+impl RateTracker {
+    fn new() -> Self {
+        RateTracker {
+            anchor_t: tokio::time::Instant::now(),
+            anchor_bytes: 0,
+            ema_bps: None,
+        }
+    }
+
+    /// Feed current done-bytes; returns (speed_bps, eta_secs).
+    fn sample(&mut self, done: u64, total: u64) -> (u64, u64) {
+        let now = tokio::time::Instant::now();
+        let dt = now.duration_since(self.anchor_t).as_secs_f64();
+        if dt >= 0.5 {
+            let inst = done.saturating_sub(self.anchor_bytes) as f64 / dt;
+            self.ema_bps = Some(match self.ema_bps {
+                None => inst,
+                Some(e) => e * 0.6 + inst * 0.4,
+            });
+            self.anchor_t = now;
+            self.anchor_bytes = done;
+        }
+        match self.ema_bps {
+            Some(bps) if bps > 0.0 => {
+                let eta = if total > done {
+                    ((total - done) as f64 / bps).round() as u64
+                } else {
+                    0
+                };
+                (bps as u64, eta)
+            }
+            _ => (0, 0),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- engine
 
 pub struct Engine {
@@ -778,6 +834,10 @@ pub struct Engine {
     last_seen: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     accepting: Arc<AtomicBool>,
+    /// Manual-cancel flags, one per direction (reset whenever a new
+    /// send/receive starts; observed by the in-flight task loops).
+    send_abort: Arc<AtomicBool>,
+    recv_abort: Arc<AtomicBool>,
     events: mpsc::Sender<EngineEvent>,
 }
 
@@ -832,6 +892,8 @@ impl Engine {
             last_seen: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
             accepting: Arc::new(AtomicBool::new(true)),
+            send_abort: Arc::new(AtomicBool::new(false)),
+            recv_abort: Arc::new(AtomicBool::new(false)),
             events: events.clone(),
         });
 
@@ -945,6 +1007,23 @@ impl Engine {
                     EngineCommand::Respond { tid, accept } => {
                         if let Some(tx) = engine.pending.lock().await.remove(&tid) {
                             let _ = tx.send(accept);
+                        }
+                    }
+                    EngineCommand::Cancel { tid, inbound } => {
+                        // Receiver still waiting on the accept prompt:
+                        // reject it like Respond(false) so the sender is
+                        // released immediately.
+                        let mut prompt_rejected = false;
+                        if let Some(tid) = &tid {
+                            if let Some(tx) = engine.pending.lock().await.remove(tid) {
+                                let _ = tx.send(false);
+                                prompt_rejected = true;
+                            }
+                        }
+                        if inbound {
+                            engine.recv_abort.store(true, Ordering::SeqCst);
+                        } else if !prompt_rejected {
+                            engine.send_abort.store(true, Ordering::SeqCst);
                         }
                     }
                     EngineCommand::Send { device_id, items } => {
@@ -1251,6 +1330,8 @@ impl Engine {
     /// Receiver side: prompt (or auto-accept) -> ECDH hello -> chunks -> ack.
     async fn receive_transfer(self: Arc<Self>, session: zenoh::Session, meta: TransferMeta) {
         let tid = meta.tid.clone();
+        // Fresh abort flag for this incoming transfer (manual Cancel sets it).
+        self.recv_abort.store(false, Ordering::SeqCst);
         let accepted = if self.config.auto_accept {
             true
         } else if !self.accepting.load(Ordering::SeqCst) {
@@ -1310,6 +1391,8 @@ impl Engine {
             }
         };
         let done_sub = session.declare_subscriber(keys::done(&tid)).await.ok();
+        // Sender-side cancel notice (AckNotice ok=false) arrives here.
+        let ack_sub = session.declare_subscriber(keys::ack(&tid)).await.ok();
         // Declared once and reused: a fresh session.put per progress tick
         // paid route-lookup overhead on the hot receive path.
         let progress_pub = session.declare_publisher(keys::progress(&tid)).await.ok();
@@ -1404,6 +1487,7 @@ impl Engine {
             let mut pending_bytes: u64 = 0;
             let mut cur_idx: usize = 0;
             let mut hasher = Sha256::new();
+            let mut tracker = RateTracker::new();
             self.emit(EngineEvent::Progress {
                 tid: tid.clone(),
                 label: format!("接收 {}", meta.display_name),
@@ -1411,6 +1495,8 @@ impl Engine {
                 total_chunks: total,
                 done_bytes: 0,
                 total_bytes: meta.total_bytes,
+                speed_bps: 0,
+                eta_secs: 0,
             });
             let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
             let mut last_emit_at = tokio::time::Instant::now();
@@ -1418,6 +1504,26 @@ impl Engine {
             'stream: while written < total {
                 tokio::select! {
                     biased;
+                    maybe_ack = async {
+                        match &ack_sub {
+                            Some(s) => s.recv_async().await.ok(),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(sample) = &maybe_ack {
+                            if let Ok(a) =
+                                serde_json::from_slice::<AckNotice>(&sample.payload().to_bytes())
+                            {
+                                if a.tid == tid && !a.ok {
+                                    failed = Some(format!(
+                                        "发送方已取消传输「{}」",
+                                        meta.display_name
+                                    ));
+                                    break 'stream;
+                                }
+                            }
+                        }
+                    }
                     maybe_done = async {
                         match &done_sub {
                             Some(s) => s.recv_async().await.ok(),
@@ -1445,6 +1551,10 @@ impl Engine {
                         }
                     }
                     chunk_res = tokio::time::timeout_at(idle_deadline, chunk_sub.recv_async()) => {
+                        if self.recv_abort.load(Ordering::SeqCst) {
+                            failed = Some(format!("已取消接收「{}」", meta.display_name));
+                            break 'stream;
+                        }
                         let sample = match chunk_res {
                             Ok(Ok(s)) => s,
                             _ => {
@@ -1550,20 +1660,45 @@ impl Engine {
                             || written + pending.len() as u32 >= total
                         {
                             last_emit_at = tokio::time::Instant::now();
+                            let done_bytes =
+                                (written_bytes + pending_bytes).min(meta.total_bytes);
+                            let (speed_bps, eta_secs) =
+                                tracker.sample(done_bytes, meta.total_bytes);
                             self.emit(EngineEvent::Progress {
                                 tid: tid.clone(),
                                 label: format!("接收 {}", meta.display_name),
                                 done_chunks: written + pending.len() as u32,
                                 total_chunks: total,
-                                done_bytes: (written_bytes + pending_bytes).min(meta.total_bytes),
+                                done_bytes,
                                 total_bytes: meta.total_bytes,
+                                speed_bps,
+                                eta_secs,
                             });
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                        if self.recv_abort.load(Ordering::SeqCst) {
+                            failed = Some(format!("已取消接收「{}」", meta.display_name));
+                            break 'stream;
                         }
                     }
                 }
             }
             drop(writers);
             if let Some(msg) = failed {
+                if self.recv_abort.load(Ordering::SeqCst) {
+                    let _ = session
+                        .put(
+                            keys::ack(&tid),
+                            serde_json::to_vec(&AckNotice {
+                                tid: tid.clone(),
+                                ok: false,
+                                error: Some("接收方已取消传输".into()),
+                            })
+                            .unwrap_or_default(),
+                        )
+                        .await;
+                }
                 let _ = std::fs::remove_dir_all(&root);
                 self.emit(EngineEvent::Failed {
                     tid: Some(tid.clone()),
@@ -1642,6 +1777,8 @@ impl Engine {
         let mut written_bytes: u64 = 0;
         let mut pending_bytes: u64 = 0;
         let mut hasher = Sha256::new();
+        let mut tracker = RateTracker::new();
+        let mut cancelled: Option<String> = None;
         self.emit(EngineEvent::Progress {
             tid: tid.clone(),
             label: format!("接收 {}", meta.display_name),
@@ -1649,12 +1786,34 @@ impl Engine {
             total_chunks: total,
             done_bytes: 0,
             total_bytes: meta.total_bytes,
+            speed_bps: 0,
+            eta_secs: 0,
         });
         let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         let mut last_emit_at = tokio::time::Instant::now();
         while written < total {
             tokio::select! {
                 biased;
+                maybe_ack = async {
+                    match &ack_sub {
+                        Some(s) => s.recv_async().await.ok(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(sample) = &maybe_ack {
+                        if let Ok(a) =
+                            serde_json::from_slice::<AckNotice>(&sample.payload().to_bytes())
+                        {
+                            if a.tid == tid && !a.ok {
+                                cancelled = Some(format!(
+                                    "发送方已取消传输「{}」",
+                                    meta.display_name
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
                 maybe_done = async {
                     match &done_sub {
                         Some(s) => s.recv_async().await.ok(),
@@ -1684,6 +1843,10 @@ impl Engine {
                     }
                 }
                 chunk_res = tokio::time::timeout_at(idle_deadline, chunk_sub.recv_async()) => {
+                    if self.recv_abort.load(Ordering::SeqCst) {
+                        cancelled = Some(format!("已取消接收「{}」", meta.display_name));
+                        break;
+                    }
                     let sample = match chunk_res {
                         Ok(Ok(s)) => s,
                         _ => {
@@ -1772,19 +1935,52 @@ impl Engine {
                         || written + pending.len() as u32 >= total
                     {
                         last_emit_at = tokio::time::Instant::now();
+                        let done_bytes =
+                            (written_bytes + pending_bytes).min(meta.total_bytes);
+                        let (speed_bps, eta_secs) =
+                            tracker.sample(done_bytes, meta.total_bytes);
                         self.emit(EngineEvent::Progress {
                             tid: tid.clone(),
                             label: format!("接收 {}", meta.display_name),
                             done_chunks: written + pending.len() as u32,
                             total_chunks: total,
-                            done_bytes: (written_bytes + pending_bytes).min(meta.total_bytes),
+                            done_bytes,
                             total_bytes: meta.total_bytes,
+                            speed_bps,
+                            eta_secs,
                         });
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                    if self.recv_abort.load(Ordering::SeqCst) {
+                        cancelled = Some(format!("已取消接收「{}」", meta.display_name));
+                        break;
                     }
                 }
             }
         }
         drop(out);
+        if let Some(msg) = cancelled {
+            let _ = std::fs::remove_file(&part_path);
+            if self.recv_abort.load(Ordering::SeqCst) {
+                let _ = session
+                    .put(
+                        keys::ack(&tid),
+                        serde_json::to_vec(&AckNotice {
+                            tid: tid.clone(),
+                            ok: false,
+                            error: Some("接收方已取消传输".into()),
+                        })
+                        .unwrap_or_default(),
+                    )
+                    .await;
+            }
+            self.emit(EngineEvent::Failed {
+                tid: Some(tid.clone()),
+                message: msg,
+            });
+            return;
+        }
 
         // Integrity: verify the signed meta digest when the sender
         // provided one (older senders, staged text/clipboard); new
@@ -1885,7 +2081,12 @@ impl Engine {
             .map(|d| d.name.clone())
             .unwrap_or_else(|| device_id.clone());
 
+        // Fresh abort flag for this send session (manual Cancel sets it).
+        self.send_abort.store(false, Ordering::SeqCst);
         for item in items {
+            if self.send_abort.load(Ordering::SeqCst) {
+                break;
+            }
             self.emit(EngineEvent::Status(format!(
                 "正在准备「{}」…",
                 item.display_name()
@@ -2054,6 +2255,9 @@ impl Engine {
                 }
             };
             let ack_sub = session.declare_subscriber(keys::ack(&tid)).await.ok();
+            // Second ack subscription owned by the progress task during the
+            // first pass, to catch a receiver-cancel notice promptly.
+            let ack_watch_sub = session.declare_subscriber(keys::ack(&tid)).await.ok();
             let progress_sub = session.declare_subscriber(keys::progress(&tid)).await.ok();
             let nack_sub = session.declare_subscriber(keys::nack(&tid)).await.ok();
 
@@ -2070,21 +2274,50 @@ impl Engine {
 
             // Wait for the receiver's hello (directed addressing via the
             // transfer-scoped key; the receiver also filters on tid).
-            let hello: HelloReply = match tokio::time::timeout(Duration::from_secs(120), async {
-                loop {
-                    let sample = hello_sub.recv_async().await.ok()?;
-                    let p = sample.payload().to_bytes();
-                    if let Ok(h) = serde_json::from_slice::<HelloReply>(&p) {
-                        if h.tid == tid {
-                            return Some(h);
+            // Polls the manual-cancel flag every 200ms while waiting.
+            enum HelloWait {
+                Reply(HelloReply),
+                Cancelled,
+                Timeout,
+            }
+            let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            let hello_wait = loop {
+                tokio::select! {
+                    biased;
+                    sample = hello_sub.recv_async() => {
+                        match sample {
+                            Ok(sample) => {
+                                let p = sample.payload().to_bytes();
+                                if let Ok(h) = serde_json::from_slice::<HelloReply>(&p) {
+                                    if h.tid == tid {
+                                        break HelloWait::Reply(h);
+                                    }
+                                }
+                            }
+                            Err(_) => break HelloWait::Timeout,
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                        if self.send_abort.load(Ordering::SeqCst) {
+                            break HelloWait::Cancelled;
+                        }
+                        if tokio::time::Instant::now() >= hello_deadline {
+                            break HelloWait::Timeout;
                         }
                     }
                 }
-            })
-            .await
-            {
-                Ok(Some(h)) => h,
-                _ => {
+            };
+            let hello: HelloReply = match hello_wait {
+                HelloWait::Reply(h) => h,
+                HelloWait::Cancelled => {
+                    self.emit(EngineEvent::Failed {
+                        tid: Some(tid.clone()),
+                        message: format!("已取消发送「{}」", display_name),
+                    });
+                    cleanup(&cleanup_paths);
+                    break;
+                }
+                HelloWait::Timeout => {
                     self.emit(EngineEvent::Failed {
                         tid: Some(tid.clone()),
                         message: format!("{} 未响应「{}」", target_name, display_name),
@@ -2197,11 +2430,14 @@ impl Engine {
                     i64::MAX / 2
                 },
                 tokio::time::Instant::now(),
+                // Set when the receiver cancels (AckNotice ok=false): lanes
+                // unblock and the send fails fast with this reason.
+                None::<String>,
             )));
             let next_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let sent_chunks = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let sent_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let send_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let send_abort = self.send_abort.clone();
             let folder_arc: Option<Arc<[FolderFile]>> =
                 folder_files.as_ref().map(|f| Arc::from(f.as_slice()));
             // Progress task: drains receiver notices into window_state and
@@ -2213,11 +2449,33 @@ impl Engine {
                 let engine = self.clone();
                 let tid2 = tid.clone();
                 let label = format!("发送 {}", display_name);
+                let ack_watch = ack_watch_sub;
                 tokio::spawn(async move {
+                    let mut tracker = RateTracker::new();
                     let mut tick = tokio::time::interval(Duration::from_millis(100));
                     loop {
                         tokio::select! {
                             biased;
+                            sample = async {
+                                match &ack_watch {
+                                    Some(s) => s.recv_async().await.ok(),
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                if let Some(sample) = sample {
+                                    let p = sample.payload().to_bytes();
+                                    if let Ok(a) = serde_json::from_slice::<AckNotice>(&p) {
+                                        if a.tid == tid2 && !a.ok {
+                                            let mut st = window_state.lock().await;
+                                            st.0 = i64::MAX / 2;
+                                            st.2 = Some(
+                                                a.error
+                                                    .unwrap_or_else(|| "接收方已取消传输".into()),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             sample = ps.recv_async() => {
                                 match sample {
                                     Ok(sample) => {
@@ -2236,13 +2494,18 @@ impl Engine {
                             _ = tick.tick() => {
                                 let done = sent_chunks.load(Ordering::Relaxed);
                                 if done > 0 {
+                                    let done_bytes = sent_bytes.load(Ordering::Relaxed);
+                                    let (speed_bps, eta_secs) =
+                                        tracker.sample(done_bytes, total_bytes);
                                     engine.emit(EngineEvent::Progress {
                                         tid: tid2.clone(),
                                         label: label.clone(),
                                         done_chunks: done.min(total_chunks as u64) as u32,
                                         total_chunks,
-                                        done_bytes: sent_bytes.load(Ordering::Relaxed),
+                                        done_bytes,
                                         total_bytes,
+                                        speed_bps,
+                                        eta_secs,
                                     });
                                 }
                             }
@@ -2289,7 +2552,10 @@ impl Engine {
                         // the receiver's contiguous progress. No progress
                         // for 60s means the receiver is gone.
                         loop {
-                            let (prog, at) = *window_state.lock().await;
+                            let (prog, at) = {
+                                let st = window_state.lock().await;
+                                (st.0, st.1)
+                            };
                             if (seq as i64) - prog <= 64 {
                                 break;
                             }
@@ -2350,9 +2616,38 @@ impl Engine {
                 h.abort();
             }
             if let Err(msg) = send_result {
+                if send_abort.load(Ordering::SeqCst) {
+                    // Notify the receiver so it discards the partial file
+                    // immediately instead of waiting out its idle timeout.
+                    let _ = session
+                        .put(
+                            keys::ack(&tid),
+                            serde_json::to_vec(&AckNotice {
+                                tid: tid.clone(),
+                                ok: false,
+                                error: Some("发送方已取消传输".into()),
+                            })
+                            .unwrap_or_default(),
+                        )
+                        .await;
+                    self.emit(EngineEvent::Failed {
+                        tid: Some(tid.clone()),
+                        message: format!("已取消发送「{}」", display_name),
+                    });
+                    cleanup(&cleanup_paths);
+                    break;
+                }
                 self.emit(EngineEvent::Failed {
                     tid: Some(tid.clone()),
                     message: msg,
+                });
+                cleanup(&cleanup_paths);
+                continue;
+            }
+            if let Some(reason) = window_state.lock().await.2.clone() {
+                self.emit(EngineEvent::Failed {
+                    tid: Some(tid.clone()),
+                    message: format!("{reason}「{}」", display_name),
                 });
                 cleanup(&cleanup_paths);
                 continue;
@@ -2364,14 +2659,17 @@ impl Engine {
                 total_chunks,
                 done_bytes: total_bytes,
                 total_bytes,
+                speed_bps: 0,
+                eta_secs: 0,
             });
 
             // Done/ack handshake with NACK retransmission rounds: if the
             // receiver reports missing chunks, resend exactly those.
             enum Outcome {
-                Ack(bool),
+                Ack(bool, Option<String>),
                 Nack(Vec<u32>),
                 Timeout,
+                Cancelled,
             }
             let mut outcome = Outcome::Timeout;
             for _round in 0..=5u32 {
@@ -2400,7 +2698,7 @@ impl Engine {
                                     let p = sample.payload().to_bytes();
                                     if let Ok(a) = serde_json::from_slice::<AckNotice>(&p) {
                                         if a.tid == tid {
-                                            return Outcome::Ack(a.ok);
+                                            return Outcome::Ack(a.ok, a.error);
                                         }
                                     }
                                 }
@@ -2418,6 +2716,11 @@ impl Engine {
                                             return Outcome::Nack(n.missing);
                                         }
                                     }
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                                if send_abort.load(Ordering::SeqCst) {
+                                    return Outcome::Cancelled;
                                 }
                             }
                         }
@@ -2462,7 +2765,7 @@ impl Engine {
                         }
                         .await;
                         if let Err(msg) = resend {
-                            outcome = Outcome::Ack(false);
+                            outcome = Outcome::Ack(false, None);
                             let _ = msg;
                             break;
                         }
@@ -2478,14 +2781,37 @@ impl Engine {
             // show 已发送 while the receiver was still missing chunks and
             // eventually timed out and discarded the partial file.
             match &outcome {
-                Outcome::Ack(true) => {}
-                Outcome::Ack(false) => {
+                Outcome::Ack(true, _) => {}
+                Outcome::Ack(false, err) => {
+                    let message = match err {
+                        Some(e) => format!("{e}「{}」", display_name),
+                        None => format!("接收端校验失败：{}", display_name),
+                    };
                     self.emit(EngineEvent::Failed {
                         tid: Some(tid.clone()),
-                        message: format!("接收端校验失败：{}", display_name),
+                        message,
                     });
                     cleanup(&cleanup_paths);
                     continue;
+                }
+                Outcome::Cancelled => {
+                    let _ = session
+                        .put(
+                            keys::ack(&tid),
+                            serde_json::to_vec(&AckNotice {
+                                tid: tid.clone(),
+                                ok: false,
+                                error: Some("发送方已取消传输".into()),
+                            })
+                            .unwrap_or_default(),
+                        )
+                        .await;
+                    self.emit(EngineEvent::Failed {
+                        tid: Some(tid.clone()),
+                        message: format!("已取消发送「{}」", display_name),
+                    });
+                    cleanup(&cleanup_paths);
+                    break;
                 }
                 Outcome::Nack(missing) => {
                     self.emit(EngineEvent::Failed {

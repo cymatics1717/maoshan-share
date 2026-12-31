@@ -242,6 +242,14 @@ fn save_settings(s: &Settings) {
     );
 }
 
+fn fmt_eta_secs(s: u64) -> String {
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
 fn fmt_bytes(n: u64) -> String {
     if n < 1024 {
         format!("{n} B")
@@ -661,6 +669,7 @@ fn run_app() {
                                         model: d.model.clone().into(),
                                         ip: ip.into(),
                                         fingerprint: d.fingerprint.clone().into(),
+                                        version: d.version.clone().into(),
                                         reachable_ips: Rc::new(slint::VecModel::from(
                                             reachable_ips,
                                         ))
@@ -692,18 +701,46 @@ fn run_app() {
                             ui.set_show_incoming(true);
                         }
                         EngineEvent::Progress {
+                            tid,
                             label,
                             done_chunks,
                             total_chunks,
-                            ..
+                            done_bytes,
+                            total_bytes,
+                            speed_bps,
+                            eta_secs,
                         } => {
                             ui.set_transfer_active(true);
                             ui.set_transfer_label(label.into());
-                            ui.set_progress(if total_chunks > 0 {
+                            ui.set_transfer_tid(tid.into());
+                            ui.set_progress(if total_bytes > 0 {
+                                done_bytes as f32 / total_bytes as f32
+                            } else if total_chunks > 0 {
                                 done_chunks as f32 / total_chunks as f32
                             } else {
                                 0.0
                             });
+                            let pct = if total_bytes > 0 {
+                                done_bytes as f64 * 100.0 / total_bytes as f64
+                            } else {
+                                0.0
+                            };
+                            let detail = if speed_bps > 0 {
+                                format!(
+                                    "{pct:.0}% · {} / {} · {}/s · 剩余 {}",
+                                    fmt_bytes(done_bytes),
+                                    fmt_bytes(total_bytes),
+                                    fmt_bytes(speed_bps),
+                                    fmt_eta_secs(eta_secs)
+                                )
+                            } else {
+                                format!(
+                                    "{pct:.0}% · {} / {}",
+                                    fmt_bytes(done_bytes),
+                                    fmt_bytes(total_bytes)
+                                )
+                            };
+                            ui.set_transfer_detail(detail.into());
                         }
                         EngineEvent::Completed {
                             kind,
@@ -985,6 +1022,9 @@ fn run_app() {
                 items.iter().map(|i| i.kind()).collect::<Vec<_>>()
             ));
             refresh_selected_model(&ui_, &[]);
+            ui_.set_transfer_active(true);
+            ui_.set_transfer_tid("".into());
+            ui_.set_transfer_detail("".into());
             let _ = tx.send(EngineCommand::Send {
                 device_id: device_id.to_string(),
                 items,
@@ -1008,6 +1048,20 @@ fn run_app() {
             if let Some(tid) = pending.lock().unwrap().take() {
                 let _ = tx.send(EngineCommand::Respond { tid, accept });
             }
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let tx = std_cmd_tx.clone();
+        ui.on_cancel_transfer(move || {
+            let Some(ui_) = weak.upgrade() else { return };
+            let tid = ui_.get_transfer_tid().to_string();
+            let inbound = ui_.get_transfer_label().to_string().starts_with("接收");
+            clip_log(&format!("cancel_transfer tid={tid} inbound={inbound}"));
+            let _ = tx.send(EngineCommand::Cancel {
+                tid: if tid.is_empty() { None } else { Some(tid) },
+                inbound,
+            });
         });
     }
     {
